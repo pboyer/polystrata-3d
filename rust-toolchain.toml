@@ -1,0 +1,7 @@
+# Pinned on purpose: the committed src/wasm-bytes.ts is built with rustc 1.89.0.
+# Newer rustc (measured: 1.100.1) produced a WASM build running at 0.32-0.98x the
+# speed of the 1.89.0 build on `npm run bench`. Do not bump this without
+# re-running the benchmarks against the current binary.
+[toolchain]
+channel = "1.89.0"
+targets = ["wasm32-unknown-unknown"]
