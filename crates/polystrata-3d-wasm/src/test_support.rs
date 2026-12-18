@@ -99,3 +99,21 @@ pub(crate) fn sweep_up(shell: &Surface3D, top: f64) -> Solid3D {
     faces.push(Face3D::from_outer(&lid));
     Solid3D::new(faces)
 }
+
+/// One quad at z = 0 over `[0,10]^2`, normal up.
+pub(crate) fn bottom() -> Surface3D {
+    Surface3D::new(vec![tilted_quad(0.0, 10.0, 0.0, 10.0, 0.0, 0.0)])
+}
+
+/// The same area as [`bottom`], drawn as two Subregions: `[0,5] x [0,10]` and `[5,10] x [0,10]`.
+pub(crate) fn split_bottom() -> Surface3D {
+    Surface3D::new(vec![
+        tilted_quad(0.0, 5.0, 0.0, 10.0, 0.0, 0.0),
+        tilted_quad(5.0, 10.0, 0.0, 10.0, 0.0, 0.0),
+    ])
+}
+
+/// A quad on the plane x = `x` over `[y0,y1] x [z0,z1]`, normal +x.
+pub(crate) fn panel_x(x: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> Face3D {
+    Face3D::from_outer(&[[x, y0, z0], [x, y1, z0], [x, y1, z1], [x, y0, z1]])
+}
