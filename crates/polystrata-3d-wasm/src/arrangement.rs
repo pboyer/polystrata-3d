@@ -5,7 +5,11 @@
 //! and the minimal face patches on each plane. Booleans (`execute_brep_3d`) run Stages 3b–4 on it.
 //!
 //! A body here is just a slice of faces, so open surfaces can be passed in as well as closed
-//! solids. The front end itself never assumes closure: closed-body shortcuts are gated on
+//! solids. The front end itself never assumes closure: its closed-body shortcuts (same-body chord
+//! skipping, the Stage-2 active zone, the multi-face passive-plane path) are gated per body on
+//! [`Arrangement3D::body_closed`] (Solid bodies only), so a closed solid keeps them next to an open
+//! surface. The Stage 3b/4 shortcuts read stricter, global flags: the early stop
+//! [`Arrangement3D::solid_bodies_closed`], the ambiguous-spoke check
 //! [`Arrangement3D::all_bodies_closed`].
 
 use super::*;
@@ -35,8 +39,24 @@ pub(crate) struct Arrangement3D {
     pub(crate) diagonal: f64,
     /// Snap radius.
     pub(crate) r0: f64,
-    /// Every input edge is shared by exactly two oppositely oriented faces of one body.
+    /// `body_closed[b]`: every input edge carrying a face of body `b` carries exactly two oppositely
+    /// oriented faces of `b` (faces of other bodies on the edge are ignored). [`build`] computes it
+    /// after Stage 1a and gates its per-body front-end shortcuts on it (for Solid bodies). After
+    /// `build` only tests read it: Stage 3b/4 gates on `solid_bodies_closed` and
+    /// `all_bodies_closed`, which also reject an input edge shared between bodies.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) body_closed: Vec<bool>,
+    /// Stricter, global: every input edge is shared by exactly two oppositely oriented faces of one
+    /// body. Implies every `body_closed[b]`; also false when two bodies share an input edge. Gates
+    /// the Stage 3b ambiguous-spoke shortcut (so it is off whenever an open Surface is present).
     pub(crate) all_bodies_closed: bool,
+    /// [`Self::all_bodies_closed`] for the Solid bodies, with Surface faces ignored: every input
+    /// edge that carries a Solid face carries exactly two oppositely oriented faces of one Solid
+    /// body. Equal to `all_bodies_closed` when no body is a Surface. Gates the Stage 3b/4 early
+    /// stop, so a closed solid keeps it next to an open shell.
+    pub(crate) solid_bodies_closed: bool,
+    /// How each body is read (one per body). Surface bodies are never used to bound a volume.
+    pub(crate) body_kinds: Vec<BodyKind>,
 }
 
 /// Does the face's plane `n . p = d` stay within `tol` of the carrier `pl` over the face's extent?
@@ -59,12 +79,18 @@ fn face_plane_within_carrier(
     })
 }
 
-/// Run Stages 0–3a on `bodies`. Returns `None` when the input has no points.
-pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arrangement3D> {
+/// Run Stages 0–3a on `bodies`, where `kinds[b]` says how body `b` is read. Returns `None` when the
+/// input has no points.
+pub(crate) fn build(
+    bodies: &[&[Face3D]],
+    kinds: &[BodyKind],
+    options: KernelOptions,
+) -> Option<Arrangement3D> {
     let body_count = bodies.len();
     if body_count == 0 {
         return None;
     }
+    debug_assert_eq!(kinds.len(), body_count, "one BodyKind per body");
 
     // Stage 0: Compute global 3D bounding box for coordinate centering & scale-aware tolerance
     let mut min_x = f64::INFINITY;
@@ -421,22 +447,81 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
 
     let num_stage1a_verts = verts.len();
     let num_stage1a_edges = edges.len();
-    let all_bodies_closed = edges[..num_stage1a_edges].iter().all(|e| {
-        if !e.alive {
-            return true;
+    // Closedness, per body. Body `b` is closed when every input edge that carries a face of `b`
+    // carries exactly two faces of `b`, oppositely oriented. Faces of other bodies on the same edge
+    // (a surface resting on a panel, two kissing solids) do not open `b`: the front-end shortcuts
+    // gated on `body_closed` only reason about `b`'s own faces.
+    let mut body_closed = vec![true; body_count];
+    let mut all_bodies_closed = true;
+    let mut solid_bodies_closed = true;
+    {
+        // Exactly two faces of one body, oppositely oriented?
+        let closed_pair = |fw: &[(usize, i32)]| match fw {
+            [(f0, s0), (f1, s1)] => {
+                norm_faces[*f0].body_index == norm_faces[*f1].body_index
+                    && s0 * norm_faces[*f0].orient_sign + s1 * norm_faces[*f1].orient_sign == 0
+            }
+            _ => false,
+        };
+        let mut solid_windings: Vec<(usize, i32)> = Vec::with_capacity(4);
+        let mut edge_count_by_body: Vec<(usize, i32, u8)> = Vec::with_capacity(4);
+        for e in &edges[..num_stage1a_edges] {
+            if !e.alive {
+                continue;
+            }
+            if !closed_pair(&e.face_windings) {
+                all_bodies_closed = false;
+            }
+            solid_windings.clear();
+            solid_windings.extend(
+                e.face_windings
+                    .iter()
+                    .filter(|&&(fi, _)| kinds[norm_faces[fi].body_index] == BodyKind::Solid),
+            );
+            // An edge of Surface faces only says nothing about the solids.
+            let surface_only = solid_windings.is_empty() && !e.face_windings.is_empty();
+            if !surface_only && !closed_pair(&solid_windings) {
+                solid_bodies_closed = false;
+            }
+            if e.face_windings.is_empty() {
+                // A self-cancelled input edge cannot be attributed to a body: be conservative.
+                body_closed.iter_mut().for_each(|c| *c = false);
+                continue;
+            }
+            // (body, oriented winding sum, face count) for the faces on this edge.
+            edge_count_by_body.clear();
+            for &(fi, s) in &e.face_windings {
+                let nf = &norm_faces[fi];
+                let w = s * nf.orient_sign;
+                match edge_count_by_body.iter_mut().find(|t| t.0 == nf.body_index) {
+                    Some(t) => {
+                        t.1 += w;
+                        t.2 = t.2.saturating_add(1);
+                    }
+                    None => edge_count_by_body.push((nf.body_index, w, 1)),
+                }
+            }
+            for &(b, w, n) in &edge_count_by_body {
+                if n != 2 || w != 0 {
+                    body_closed[b] = false;
+                }
+            }
         }
-        if e.face_windings.len() != 2 {
-            return false;
-        }
-        let (f0, s0) = e.face_windings[0];
-        let (f1, s1) = e.face_windings[1];
-        norm_faces[f0].body_index == norm_faces[f1].body_index
-            && s0 * norm_faces[f0].orient_sign + s1 * norm_faces[f1].orient_sign == 0
-    });
+    }
+    debug_assert!(!all_bodies_closed || body_closed.iter().all(|&c| c));
+    debug_assert!(!all_bodies_closed || solid_bodies_closed);
     let mut plane_active_1b: Vec<bool> = vec![false; planes.len()];
 
     // 1b. Inject all 1D polygon-plane intersection chords where faces on `π_b ≠ π_c` cross `π_c`
-    let skip_closed_same_body = all_bodies_closed && r0 <= 1e-4 * diagonal && body_count >= 2;
+    // Same-body chord skipping: two faces of one closed solid only meet along their shared input
+    // edges, so their chords need not be injected. Gated per body (`closed_solid`), so a closed
+    // solid keeps the shortcut when another input is an open surface.
+    // A Surface body's faces may cut each other's planes: never skip them, even
+    // when the surface happens to be closed. `closed_solid` also gates the other front-end
+    // shortcuts below (Stage-2 active zone, multi-face passive planes).
+    let closed_solid: Vec<bool> =
+        (0..body_count).map(|b| body_closed[b] && kinds[b] == BodyKind::Solid).collect();
+    let skip_closed_same_body = r0 <= 1e-4 * diagonal && body_count >= 2;
     let z_low = min_z - center.z;
     let vox_x_inv = if dx > 1e-9 { 31.0 / dx } else { 0.0 };
     let vox_y_inv = if dy > 1e-9 { 31.0 / dy } else { 0.0 };
@@ -563,7 +648,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
     let mut faces_by_min_x: Vec<(f64, u64, u64, usize)> =
         Vec::with_capacity(norm_faces.len());
     for (idx, nf) in norm_faces.iter().enumerate() {
-        if all_planes_single_body && !face_near_other_vox[idx] {
+        if all_planes_single_body && closed_solid[nf.body_index] && !face_near_other_vox[idx] {
             continue;
         }
         let my = range_mask_64(nf.min_pt.y, nf.max_pt.y, y_low, y64_inv);
@@ -581,7 +666,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
         }
         let single_body_on_plane = if skip_closed_same_body {
             let b0 = norm_faces[on_plane_faces[0]].body_index;
-            if on_plane_faces.iter().all(|&fi| norm_faces[fi].body_index == b0) {
+            if closed_solid[b0] && on_plane_faces.iter().all(|&fi| norm_faces[fi].body_index == b0) {
                 Some(b0)
             } else {
                 None
@@ -789,7 +874,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
         }
         for (p_id, on_plane) in faces_on_plane.iter().enumerate() {
             let multi_body_or_unclosed = on_plane.len() > 1
-                && (!all_bodies_closed
+                && (!closed_solid[norm_faces[on_plane[0]].body_index]
                     || on_plane
                         .iter()
                         .any(|&fi| norm_faces[fi].body_index != norm_faces[on_plane[0]].body_index));
@@ -911,7 +996,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
             let k = nf_outer_vids[nf_idx].len();
             nf.loops_3d.len() == 1 && (k == 3 || k == 4) && plane_edges.len() == k && nf.area_2d > pl.area_eps
         } else {
-            all_bodies_closed
+            closed_solid[norm_faces[on_plane[0]].body_index]
                 && !plane_active_1b[p_id]
                 && r0 <= 1e-4 * diagonal
                 && on_plane.iter().all(|&fi| {
@@ -1011,6 +1096,11 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                         };
                         let mut delta_w = vec![0i32; body_count];
                         delta_w[nf.body_index] = nf.orient_sign;
+                        let surface_faces = if kinds[nf.body_index] == BodyKind::Surface {
+                            vec![(nf_idx, nf.orient_sign)]
+                        } else {
+                            Vec::new()
+                        };
                         patches.push(FacePatch3D {
                             plane_id: p_id,
                             merged_planes: vec![p_id],
@@ -1020,6 +1110,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                             sample_2d,
                             area_2d: area,
                             delta_w,
+                            surface_faces,
                             alive: true,
                         });
                     } else {
@@ -1067,6 +1158,11 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                     if let Some((sample_2d, area)) = sample_and_area {
                         let mut delta_w = vec![0i32; body_count];
                         delta_w[nf.body_index] = nf.orient_sign;
+                        let surface_faces = if kinds[nf.body_index] == BodyKind::Surface {
+                            vec![(nf_idx, nf.orient_sign)]
+                        } else {
+                            Vec::new()
+                        };
                         patches.push(FacePatch3D {
                             plane_id: p_id,
                             merged_planes: vec![p_id],
@@ -1076,6 +1172,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                             sample_2d,
                             area_2d: area,
                             delta_w,
+                            surface_faces,
                             alive: true,
                         });
                     } else {
@@ -1098,7 +1195,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
             &norm_faces,
             &verts,
             &edges,
-            body_count,
+            kinds,
             options.winding_rule,
             &mut patches,
         );
@@ -1117,6 +1214,65 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
         center,
         diagonal,
         r0,
+        body_closed,
         all_bodies_closed,
+        solid_bodies_closed,
+        body_kinds: kinds.to_vec(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{probe_block, probe_canopy};
+
+    fn quad(pts: [[f64; 3]; 4]) -> Face3D {
+        Face3D::from_outer(&pts)
+    }
+
+    fn build_default(bodies: &[&[Face3D]], kinds: &[BodyKind]) -> Arrangement3D {
+        build(bodies, kinds, KernelOptions::default()).expect("non-empty input")
+    }
+
+    #[test]
+    fn closed_solid_stays_closed_next_to_an_open_surface() {
+        let block = probe_block();
+        // The probe canopy crosses the block. The second canopy's low rim is exactly the top
+        // edge y = 0, z = 3 of the block, so the two bodies share an input edge.
+        let sharing_an_edge = vec![quad([
+            [0.0, 0.0, 3.0],
+            [10.0, 0.0, 3.0],
+            [10.0, 10.0, 5.0],
+            [0.0, 10.0, 5.0],
+        ])];
+        for canopy in [probe_canopy().faces, sharing_an_edge] {
+            let arr = build_default(
+                &[&canopy, &block.faces],
+                &[BodyKind::Surface, BodyKind::Solid],
+            );
+            assert_eq!(arr.body_closed, vec![false, true]);
+            assert!(!arr.all_bodies_closed);
+            assert!(arr.solid_bodies_closed);
+        }
+    }
+
+    #[test]
+    fn two_closed_solids_sharing_an_edge_are_each_closed_but_not_all_closed() {
+        // The strict all-bodies flag (read by Stage 4) still trips on shared input edges.
+        let a = Solid3D::from_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let b = Solid3D::from_box([1.0, 1.0, 0.0], [2.0, 2.0, 1.0]);
+        let arr = build_default(&[&a.faces, &b.faces], &[BodyKind::Solid, BodyKind::Solid]);
+        assert_eq!(arr.body_closed, vec![true, true]);
+        assert!(!arr.all_bodies_closed);
+        assert!(!arr.solid_bodies_closed);
+    }
+    #[test]
+    fn disjoint_closed_solids_are_all_closed() {
+        let a = Solid3D::from_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let b = Solid3D::from_box([0.5, 0.5, 0.5], [2.0, 2.0, 2.0]);
+        let arr = build_default(&[&a.faces, &b.faces], &[BodyKind::Solid, BodyKind::Solid]);
+        assert_eq!(arr.body_closed, vec![true, true]);
+        assert!(arr.all_bodies_closed);
+        assert!(arr.solid_bodies_closed);
+    }
 }
