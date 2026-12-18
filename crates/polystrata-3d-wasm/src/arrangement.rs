@@ -1301,6 +1301,25 @@ mod tests {
     }
 
     #[test]
+    fn canopy_glancing_off_the_lid_by_more_than_r0_splits_off_the_wedge_above_it() {
+        let block = Solid3D::from_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let canopy = tilted_canopy_over_the_lid(GLANCING_SLOPE);
+        let (front, back) =
+            shell_clip::split_solid_by_shell(&block, &canopy, KernelOptions::default());
+        // Front (above the canopy): the wedge over x in [0, 5], height slope (5 - x), depth 10.
+        let wedge = GLANCING_SLOPE * 12.5 * 10.0;
+        assert!(
+            (front.result.total_volume - wedge).abs() < 1e-3 * wedge,
+            "front {} vs wedge {}",
+            front.result.total_volume,
+            wedge
+        );
+        assert!((back.result.total_volume - (1000.0 - wedge)).abs() < 1e-9 * 1000.0);
+        assert_eq!(front.result.unmatched_half_edge_count, 0);
+        assert_eq!(back.result.unmatched_half_edge_count, 0);
+    }
+
+    #[test]
     fn small_face_inside_a_unit_box_keeps_its_area() {
         // A 3e-6 square: edges ~170 x the default r0 (1e-8 * diag), area 9e-12.
         let block = Solid3D::from_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);

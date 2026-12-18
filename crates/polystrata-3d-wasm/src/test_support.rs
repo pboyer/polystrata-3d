@@ -48,3 +48,54 @@ pub(crate) fn reversed(face: &Face3D) -> Face3D {
     let rev: Vec<[f64; 3]> = face.outer.iter().rev().map(|p| [p.x, p.y, p.z]).collect();
     Face3D::from_outer(&rev)
 }
+
+/// The solid swept from a heightfield shell (normals up) straight up to `top`: the shell
+/// reversed as its bottom, vertical panels on the shell's boundary edges, and a flat lid.
+pub(crate) fn sweep_up(shell: &Surface3D, top: f64) -> Solid3D {
+    let key = |p: Point3D| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64);
+    let mut directed = Vec::new();
+    for f in &shell.faces {
+        for i in 0..f.outer.len() {
+            directed.push((f.outer[i], f.outer[(i + 1) % f.outer.len()]));
+        }
+    }
+    let boundary: Vec<(Point3D, Point3D)> = directed
+        .iter()
+        .copied()
+        .filter(|&(a, b)| {
+            !directed
+                .iter()
+                .any(|&(c, d)| key(c) == key(b) && key(d) == key(a))
+        })
+        .collect();
+    let mut faces: Vec<Face3D> = shell
+        .faces
+        .iter()
+        .map(|f| {
+            let rev: Vec<[f64; 3]> = f.outer.iter().rev().map(|p| [p.x, p.y, p.z]).collect();
+            Face3D::from_outer(&rev)
+        })
+        .collect();
+    for &(a, b) in &boundary {
+        faces.push(Face3D::from_outer(&[
+            [a.x, a.y, a.z],
+            [b.x, b.y, b.z],
+            [b.x, b.y, top],
+            [a.x, a.y, top],
+        ]));
+    }
+    // Lid: chain the boundary edges into one CCW loop (seen from above).
+    let mut lid = vec![boundary[0].0];
+    let mut cur = boundary[0].1;
+    while key(cur) != key(lid[0]) {
+        lid.push(cur);
+        cur = boundary
+            .iter()
+            .find(|&&(a, _)| key(a) == key(cur))
+            .unwrap()
+            .1;
+    }
+    let lid: Vec<[f64; 3]> = lid.iter().map(|p| [p.x, p.y, top]).collect();
+    faces.push(Face3D::from_outer(&lid));
+    Solid3D::new(faces)
+}

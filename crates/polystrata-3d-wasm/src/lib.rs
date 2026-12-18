@@ -28,11 +28,13 @@
 //!    diagonals into strictly planar triangles (Option B).
 
 mod arrangement;
+mod shell_clip;
 mod surface_clip;
 
 #[cfg(test)]
 mod test_support;
 
+pub use shell_clip::{split_solid_by_shell, ShellClipResult3D, ShellSide};
 pub use surface_clip::{clip_surface_by_solid, SurfaceClipResult3D, SurfacePieces3D};
 
 /// A 2D point in double-precision (`f64`) carrier-plane coordinates.
@@ -5479,6 +5481,57 @@ pub extern "C" fn wasm_brep3d_clip_surface(
     })
 }
 
+/// Split input body 0 (a solid) by input body 1 (a shell).
+///
+/// Writes both sides to the face output buffers in order front, back
+/// (`wasm_brep3d_get_out_group_face_counts_ptr` gives `[front, back, 0]`), per-side stats
+/// (`wasm_brep3d_get_out_shell_side_stats_ptr`) and the diagnostics. The generic getters (volume,
+/// area, vertex, edge and unmatched counts) total the two sides. Returns the total face count.
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_split_solid_by_shell(
+    winding_rule: u32,
+    snap_factor: f64,
+    simplify_collinear: u32,
+) -> u32 {
+    WASM_BREP3D_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.ensure_parsed();
+        let opts = wasm_decode_options(winding_rule, snap_factor, simplify_collinear);
+        let empty = Solid3D { faces: Vec::new() };
+        let solid = buf.parsed_solids.first().unwrap_or(&empty);
+        let shell = buf.parsed_solids.get(1).unwrap_or(&empty);
+        let (front, back) =
+            shell_clip::split_solid_faces_by_shell(&solid.faces, &shell.faces, opts);
+        let sides = [&front, &back];
+
+        buf.write_faces(sides.iter().flat_map(|r| r.result.solid.faces.iter()));
+        buf.out_face_source.clear();
+        buf.out_group_face_counts = [0; 3];
+        buf.out_shell_side_stats = [0.0; 12];
+        for (i, res) in sides.iter().enumerate() {
+            let r = &res.result;
+            buf.out_group_face_counts[i] = r.solid.faces.len() as u32;
+            buf.out_shell_side_stats[6 * i..6 * i + 6].copy_from_slice(&[
+                r.total_volume,
+                r.total_surface_area,
+                r.vertex_count as f64,
+                r.edge_count as f64,
+                r.unmatched_half_edge_count as f64,
+                res.uncut_shell_area,
+            ]);
+        }
+        buf.write_diagnostics(&front.diagnostics);
+        // The generic getters total the two sides.
+        let written = || sides.iter().map(|r| &r.result);
+        buf.out_volume = written().fold(0.0, |a, r| a + r.total_volume);
+        buf.out_area = written().fold(0.0, |a, r| a + r.total_surface_area);
+        buf.out_vertex_count = written().map(|r| r.vertex_count as u32).sum();
+        buf.out_edge_count = written().map(|r| r.edge_count as u32).sum();
+        buf.out_unmatched_he_count = written().map(|r| r.unmatched_half_edge_count as u32).sum();
+
+        buf.out_group_face_counts.iter().sum()
+    })
+}
 
 #[no_mangle]
 pub extern "C" fn wasm_brep3d_get_out_shell_side_stats_ptr() -> *const f64 {
