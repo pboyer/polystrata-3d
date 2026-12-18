@@ -4,6 +4,7 @@ import {
   computeLoopNormal3D,
   createBox3D,
   splitSolidByShell,
+  splitSurfaces,
   union3D,
   type Face3D,
   type Point3D,
@@ -45,9 +46,12 @@ function unionTwoBoxes() {
 }
 
 describe("WASM generic result getters", () => {
-  it("are overwritten by an empty surface clip", () => {
+  it.each([
+    ["clip", () => clipSurface({ faces: [] }, block)],
+    ["split", () => splitSurfaces({ faces: [] }, { faces: [] })],
+  ] as const)("are overwritten by an empty surface %s", (_name, run) => {
     unionTwoBoxes();
-    clipSurface({ faces: [] }, block);
+    run();
     expect(generic()).toEqual({
       volume: 0,
       area: 0,
@@ -55,6 +59,20 @@ describe("WASM generic result getters", () => {
       edgeCount: 0,
       unmatchedHalfEdgeCount: 0,
     });
+  });
+
+  it("total the surface split's sides", () => {
+    unionTwoBoxes();
+    const { a, b } = splitSurfaces(canopy, { faces: [face([[5, -2, 0], [5, 12, 0], [5, 12, 5], [5, -2, 5]])] });
+    const sides = [a.pieces, b.pieces];
+    const sum = (f: (g: (typeof sides)[number]) => number) => sides.reduce((s, g) => s + f(g), 0);
+    const g = generic();
+    expect(a.pieceCount).toBe(2);
+    expect(g.vertexCount).toBe(sum((g) => g.vertexCount));
+    expect(g.edgeCount).toBe(sum((g) => g.edgeCount));
+    expect(g.unmatchedHalfEdgeCount).toBe(sum((g) => g.boundaryEdgeCount));
+    expect(g.volume).toBe(0);
+    expect(g.area).toBeCloseTo(sum((g) => g.totalArea), 9);
   });
 
   it("total the surface clip's groups", () => {
