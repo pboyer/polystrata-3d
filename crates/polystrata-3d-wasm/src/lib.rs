@@ -28,10 +28,12 @@
 //!    diagonals into strictly planar triangles (Option B).
 
 mod arrangement;
+mod surface_clip;
 
 #[cfg(test)]
 mod test_support;
 
+pub use surface_clip::{clip_surface_by_solid, SurfaceClipResult3D, SurfacePieces3D};
 
 /// A 2D point in double-precision (`f64`) carrier-plane coordinates.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -5421,6 +5423,60 @@ impl WasmBRep3DBuffer {
             self.out_diag_measure.push(d.measure.unwrap_or(f64::NAN));
         }
     }
+}
+
+/// Clip input body 0 (an open surface) by input body 1 (a solid).
+///
+/// Writes the pieces to the face output buffers in group order inside, outside, on_boundary
+/// (`wasm_brep3d_get_out_group_face_counts_ptr`), one `[body, face]` source per face, per-group
+/// stats, the on-boundary same-normal flags, and the diagnostics. The generic getters (volume 0,
+/// area, vertex, edge and unmatched counts, the last being open edges) total the three groups.
+/// Returns the total face count.
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_clip_surface(
+    winding_rule: u32,
+    snap_factor: f64,
+    simplify_collinear: u32,
+) -> u32 {
+    WASM_BREP3D_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.ensure_parsed();
+        let opts = wasm_decode_options(winding_rule, snap_factor, simplify_collinear);
+        let empty = Solid3D { faces: Vec::new() };
+        let surface = buf.parsed_solids.first().unwrap_or(&empty);
+        let solid = buf.parsed_solids.get(1).unwrap_or(&empty);
+        let res = surface_clip::clip_surface_faces_by_solid(&surface.faces, &solid.faces, opts);
+
+        let groups = [&res.inside, &res.outside, &res.on_boundary];
+        buf.write_faces(groups.iter().flat_map(|g| g.faces.iter()));
+        buf.out_face_source.clear();
+        for (g_idx, g) in groups.iter().enumerate() {
+            for &src in &g.source {
+                let raw = buf.raw_source(src);
+                buf.out_face_source.push(raw.body);
+                buf.out_face_source.push(raw.face);
+            }
+            buf.out_group_face_counts[g_idx] = g.faces.len() as u32;
+            buf.out_group_stats[4 * g_idx] = g.total_area;
+            buf.out_group_stats[4 * g_idx + 1] = g.vertex_count as f64;
+            buf.out_group_stats[4 * g_idx + 2] = g.edge_count as f64;
+            buf.out_group_stats[4 * g_idx + 3] = g.boundary_edge_count as f64;
+        }
+        buf.out_on_boundary_same_normal = res
+            .on_boundary_same_normal
+            .iter()
+            .map(|&same| same as u32)
+            .collect();
+        buf.write_diagnostics(&res.diagnostics);
+        // The generic getters total the three groups; open edges count as unmatched.
+        buf.out_volume = 0.0;
+        buf.out_area = groups.iter().fold(0.0, |a, g| a + g.total_area);
+        buf.out_vertex_count = groups.iter().map(|g| g.vertex_count as u32).sum();
+        buf.out_edge_count = groups.iter().map(|g| g.edge_count as u32).sum();
+        buf.out_unmatched_he_count = groups.iter().map(|g| g.boundary_edge_count as u32).sum();
+
+        groups.iter().map(|g| g.faces.len() as u32).sum()
+    })
 }
 
 

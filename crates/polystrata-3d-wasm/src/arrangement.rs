@@ -1266,6 +1266,71 @@ mod tests {
         assert!(!arr.all_bodies_closed);
         assert!(!arr.solid_bodies_closed);
     }
+
+    /// A tilted canopy over `[-1, 11]^2` on `z = 10 + slope (x - 5)`: it crosses the lid of the
+    /// 10 x 10 x 10 block at x = 5, so for any slope > 0 half the block's top is under the canopy.
+    fn tilted_canopy_over_the_lid(slope: f64) -> Surface3D {
+        let z = |x: f64| 10.0 + slope * (x - 5.0);
+        Surface3D::new(vec![quad([
+            [-1.0, -1.0, z(-1.0)],
+            [11.0, -1.0, z(11.0)],
+            [11.0, 11.0, z(11.0)],
+            [-1.0, 11.0, z(-1.0)],
+        ])])
+    }
+
+    // Slope 4e-5: the normals agree to 1 - 8e-10 (inside the old angular cutoff), but the canopy is
+    // 2e-4 off the lid at the panels, about 1e4 r0.
+    const GLANCING_SLOPE: f64 = 4e-5;
+
+    #[test]
+    fn canopy_glancing_off_the_lid_by_more_than_r0_is_clipped_not_snapped() {
+        let block = Solid3D::from_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let canopy = tilted_canopy_over_the_lid(GLANCING_SLOPE);
+        let res = surface_clip::clip_surface_by_solid(&canopy, &block, KernelOptions::default());
+        // Inside: x in [0, 5] x y in [0, 10] (z < 10 there). The slope stretches area by 1e-9.
+        assert!(
+            (res.inside.total_area - 50.0).abs() < 1e-6,
+            "inside {} (on boundary {}, outside {})",
+            res.inside.total_area,
+            res.on_boundary.total_area,
+            res.outside.total_area
+        );
+        assert!((res.outside.total_area - 94.0).abs() < 1e-6, "outside {}", res.outside.total_area);
+        assert_eq!(res.on_boundary.total_area, 0.0);
+    }
+
+    #[test]
+    fn small_face_inside_a_unit_box_keeps_its_area() {
+        // A 3e-6 square: edges ~170 x the default r0 (1e-8 * diag), area 9e-12.
+        let block = Solid3D::from_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let (x0, s) = (0.5, 3e-6);
+        let face = quad([
+            [x0, x0, 0.5],
+            [x0 + s, x0, 0.5],
+            [x0 + s, x0 + s, 0.5],
+            [x0, x0 + s, 0.5],
+        ]);
+        let area = face.area();
+        let res = surface_clip::clip_surface_by_solid(
+            &Surface3D::new(vec![face]),
+            &block,
+            KernelOptions::default(),
+        );
+        let total = res.inside.total_area + res.outside.total_area + res.on_boundary.total_area;
+        assert!((total - area).abs() <= 1e-9 * area, "total {total} vs {area}");
+        assert!((res.inside.total_area - area).abs() <= 1e-9 * area, "inside {}", res.inside.total_area);
+        let face_area: f64 = res.inside.faces.iter().map(|f| f.area()).sum();
+        let tri_area: f64 = res
+            .inside
+            .triangles
+            .iter()
+            .map(|[a, b, c]| 0.5 * b.sub(*a).cross(c.sub(*a)).norm())
+            .sum();
+        assert!((face_area - area).abs() <= 1e-9 * area, "face area {face_area}");
+        assert!((tri_area - area).abs() <= 1e-9 * area, "triangle area {tri_area}");
+    }
+
     #[test]
     fn disjoint_closed_solids_are_all_closed() {
         let a = Solid3D::from_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
