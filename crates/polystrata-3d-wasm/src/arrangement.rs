@@ -39,6 +39,26 @@ pub(crate) struct Arrangement3D {
     pub(crate) all_bodies_closed: bool,
 }
 
+/// Does the face's plane `n . p = d` stay within `tol` of the carrier `pl` over the face's extent?
+///
+/// The angular test alone is not enough: two planes whose normals agree to `1 - 1e-9` still drift
+/// apart by `|n - n_c| * extent`, which over a large face is far beyond r0. The separation of two
+/// planes is affine along the face, so it peaks at an outer-loop vertex. Each vertex is first
+/// projected onto the face's own plane, so a face that is itself slightly non-planar is not
+/// penalised for that here.
+fn face_plane_within_carrier(
+    pl: &CanonicalPlane,
+    n: Point3D,
+    d: f64,
+    outer: &[Point3D],
+    tol: f64,
+) -> bool {
+    outer.iter().all(|&p| {
+        let on_face_plane = p.sub(n.scale(n.dot(p) - d));
+        (pl.normal.dot(on_face_plane) - pl.d).abs() <= tol
+    })
+}
+
 /// Run Stages 0–3a on `bodies`. Returns `None` when the input has no points.
 pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arrangement3D> {
     let body_count = bodies.len();
@@ -88,6 +108,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
         .max(1e-9 * diagonal);
     let plane_dist_tol = r0;
     let plane_cos_tol = 1.0 - 1e-9;
+    let area_eps = degenerate_area_tol(r0, diagonal);
 
     // Cluster input faces into Canonical Carrier Planes
     let mut planes: Vec<CanonicalPlane> = Vec::new();
@@ -135,6 +156,13 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                             let pl = &mut planes[p_idx];
                             if (pl.d - can_d).abs() <= plane_dist_tol
                                 && pl.normal.dot(can_n) >= plane_cos_tol
+                                && face_plane_within_carrier(
+                                    pl,
+                                    can_n,
+                                    can_d,
+                                    &shifted_outer,
+                                    plane_dist_tol,
+                                )
                             {
                                 pl.min_pt.x = pl.min_pt.x.min(f_min.x);
                                 pl.min_pt.y = pl.min_pt.y.min(f_min.y);
@@ -152,6 +180,13 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                 for (p_idx, pl) in planes.iter_mut().enumerate() {
                     if (pl.d - can_d).abs() <= plane_dist_tol
                         && pl.normal.dot(can_n) >= plane_cos_tol
+                        && face_plane_within_carrier(
+                            pl,
+                            can_n,
+                            can_d,
+                            &shifted_outer,
+                            plane_dist_tol,
+                        )
                     {
                         pl.min_pt.x = pl.min_pt.x.min(f_min.x);
                         pl.min_pt.y = pl.min_pt.y.min(f_min.y);
@@ -179,6 +214,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                         d: can_d,
                         min_pt: f_min,
                         max_pt: f_max,
+                        area_eps,
                     });
                     if use_plane_grid {
                         let bx = (((can_n.x + 1.0) * 7.5).floor() as isize).clamp(0, 15) as usize;
@@ -873,7 +909,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
             let nf_idx = on_plane[0];
             let nf = &norm_faces[nf_idx];
             let k = nf_outer_vids[nf_idx].len();
-            nf.loops_3d.len() == 1 && (k == 3 || k == 4) && plane_edges.len() == k && nf.area_2d > 1e-11
+            nf.loops_3d.len() == 1 && (k == 3 || k == 4) && plane_edges.len() == k && nf.area_2d > pl.area_eps
         } else {
             all_bodies_closed
                 && !plane_active_1b[p_id]
@@ -884,7 +920,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                     nf.body_index == norm_faces[on_plane[0]].body_index
                         && nf.loops_3d.len() == 1
                         && (k == 3 || k == 4)
-                        && nf.area_2d > 1e-11
+                        && nf.area_2d > pl.area_eps
                 })
                 && {
                     let expected_he: usize = on_plane.iter().map(|&fi| nf_outer_vids[fi].len()).sum();
@@ -968,7 +1004,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                     let p1 = pl.project_2d(verts[orig_vids[1] as usize].rep);
                     let p2 = pl.project_2d(verts[orig_vids[2] as usize].rep);
                     let area = 0.5 * cross_2d(p0, p1, p2);
-                    if area > 1e-11 {
+                    if area > pl.area_eps {
                         let sample_2d = Point2D {
                             x: (p0.x + p1.x + p2.x) * (1.0 / 3.0),
                             y: (p0.y + p1.y + p2.y) * (1.0 / 3.0),
@@ -999,7 +1035,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                     let a023 = 0.5 * cross_2d(p0, p2, p3);
                     let a013 = 0.5 * cross_2d(p0, p1, p3);
                     let a123 = 0.5 * cross_2d(p1, p2, p3);
-                    let sample_and_area = if a012 > 1e-11 && a023 > 1e-11 {
+                    let sample_and_area = if a012 > pl.area_eps && a023 > pl.area_eps {
                         let sample = if a012 >= a023 {
                             Point2D {
                                 x: (p0.x + p1.x + p2.x) * (1.0 / 3.0),
@@ -1012,7 +1048,7 @@ pub(crate) fn build(bodies: &[&[Face3D]], options: KernelOptions) -> Option<Arra
                             }
                         };
                         Some((sample, a012 + a023))
-                    } else if a013 > 1e-11 && a123 > 1e-11 {
+                    } else if a013 > pl.area_eps && a123 > pl.area_eps {
                         let sample = if a013 >= a123 {
                             Point2D {
                                 x: (p0.x + p1.x + p3.x) * (1.0 / 3.0),

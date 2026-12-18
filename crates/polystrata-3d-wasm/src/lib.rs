@@ -95,8 +95,9 @@ impl BooleanOp {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct KernelOptions {
     /// Base snap tolerance `r₀`.
-    /// When `None`, the kernel automatically selects a scale-aware tolerance
-    /// (`1e-9 × bounding_box_diagonal`) and caps vertex tolerance ball growth at `r_max = 4 × r₀`.
+    /// When `None`, the kernel selects a scale-aware tolerance (`1e-8 × bounding_box_diagonal`).
+    /// A value below `1e-9 × bounding_box_diagonal` is raised to that floor. Vertex tolerance
+    /// balls grow to at most `r_max = 2 × r₀`. (`bounding_box_diagonal` is at least `1`.)
     pub snap_tolerance: Option<f64>,
     /// Winding rule used to determine inside/outside for each input solid.
     /// Defaults to [`WindingRule::Positive`].
@@ -542,6 +543,17 @@ struct CanonicalPlane {
     d: f64,
     min_pt: Point3D,
     max_pt: Point3D,
+    /// Loops on this plane with |signed area| at or below this are degenerate (zero area). See
+    /// [`degenerate_area_tol`].
+    area_eps: f64,
+}
+
+/// The area below which a 2D loop counts as degenerate: the larger of the snap scale `r0^2` (a
+/// loop that small has no interior wider than the snap radius anywhere) and the shoelace round-off
+/// for coordinates up to `diagonal` (`64 eps diagonal^2`). It scales with the model, so a valid
+/// face far below any absolute constant but well above snap size keeps its area.
+fn degenerate_area_tol(r0: f64, diagonal: f64) -> f64 {
+    (r0 * r0).max(64.0 * f64::EPSILON * diagonal * diagonal)
 }
 
 impl CanonicalPlane {
@@ -1918,10 +1930,29 @@ fn inject_face_plane_chords_3d(
         let in_other = point_in_or_near_face_2d(mid, &other_nf.loops_2d, winding_rule, 1e-7);
         let mid_3d = other_pl.unproject_3d(mid.x, mid.y);
         let mid_target_2d = target_pl.project_2d(mid_3d);
+        // A piece counts as inside the target when its midpoint is inside a target face, or near
+        // its boundary with both ends within r0 of the face too (a chord running along the
+        // boundary). A piece whose midpoint is merely near while an end leaves the face is an
+        // overshoot: keeping it would end the chord up to `2 * near_tol` (`near_tol` is at least
+        // 1e-7) outside the face, beyond the r0 at which Stage 2 joins it to the boundary edge
+        // it crosses.
+        let e0_3d = other_pl.unproject_3d(p0.x, p0.y);
+        let e1_3d = other_pl.unproject_3d(p1.x, p1.y);
         let in_target = target_plane_faces.iter().any(|&tf_idx| {
             let tf = &norm_faces[tf_idx];
-            aabb_overlap_3d(other_nf.min_pt, other_nf.max_pt, tf.min_pt, tf.max_pt, r0)
-                && point_in_or_near_face_2d(mid_target_2d, &tf.loops_2d, winding_rule, near_tol)
+            if !aabb_overlap_3d(other_nf.min_pt, other_nf.max_pt, tf.min_pt, tf.max_pt, r0) {
+                return false;
+            }
+            let w = loops_winding_2d(mid_target_2d, &tf.loops_2d);
+            if w != 0 && winding_rule.apply(w as f64) {
+                return true;
+            }
+            let near = |pt: Point2D, tol: f64| {
+                point_in_or_near_face_2d(pt, &tf.loops_2d, winding_rule, tol)
+            };
+            near(mid_target_2d, near_tol)
+                && near(target_pl.project_2d(e0_3d), r0)
+                && near(target_pl.project_2d(e1_3d), r0)
         });
         let inside = in_other && in_target;
 
@@ -2186,6 +2217,12 @@ fn consolidate_3d_complex(
     let mut sorted_e_step5: Vec<(f64, usize)> = Vec::new();
 
     for iter in 0..32 {
+        // The first pass only splits edges at the vertices lying on them (to rounding, see
+        // `on_edge_tol` in step 4), before anything moves. Merging first (steps 1-3) can move an
+        // edge's endpoint by up to `r_max`, swinging the edge away from a vertex that lay exactly
+        // on it (a Stage 1b chord ending on a face boundary), and the edge is then never split
+        // there. Snapped T-junctions and crossings wait for the regular passes.
+        let split_only = iter == 0;
         let mut changed = false;
         vert_active.resize(verts.len(), true);
         if vert_adj.len() < verts.len() {
@@ -2236,6 +2273,9 @@ fn consolidate_3d_complex(
 
         let mut cand_js: Vec<usize> = Vec::with_capacity(16);
         for i in 0..nv {
+            if split_only {
+                break;
+            }
             if !verts[i].alive || !vert_active[i] {
                 continue;
             }
@@ -2300,6 +2340,9 @@ fn consolidate_3d_complex(
         // 2. Micro-Edge Contraction & Endpoint Remap
         let ne = edges.len();
         for e_idx in 0..ne {
+            if split_only {
+                break;
+            }
             if !edges[e_idx].alive {
                 continue;
             }
@@ -2366,6 +2409,9 @@ fn consolidate_3d_complex(
         // 3. Deduplicate Coincident Undirected Edges `{v0, v1}` in O(E log E)
         sorted_e_step3.clear();
         for i in 0..edges.len() {
+            if split_only {
+                break;
+            }
             if !edges[i].alive {
                 continue;
             }
@@ -2426,12 +2472,18 @@ fn consolidate_3d_complex(
         edge_splits.resize(edges.len(), Vec::new());
 
         // 4. Ball-Tube 3D & Co-Carrier 2D T-Junction Splits (1D X-Sorted Sweep-and-Prune)
+        // In the split-only pass a vertex splits an edge only if it lies on it to rounding.
+        // It also reads input positions (`pos`), not representatives: Step 0 may already have
+        // projected a vertex off the boundary edge it lies on, onto the corner of its planes.
+        let on_edge_tol = 1e-6 * r0;
+        let on_edge_tol_sq = on_edge_tol * on_edge_tol;
+        let at = |v: &Vert3D| if split_only { v.pos } else { v.rep };
         let cur_nv = verts.len();
         let cur_ne = edges.len();
         sorted_v_step4.clear();
         for w in 0..cur_nv {
             if verts[w].alive && vert_active[w] {
-                sorted_v_step4.push((verts[w].rep.x, w));
+                sorted_v_step4.push((at(&verts[w]).x, w));
             }
         }
         sorted_v_step4.sort_unstable_by(|a, b| {
@@ -2447,8 +2499,8 @@ fn consolidate_3d_complex(
             if !vert_active[u] && !vert_active[v] {
                 continue;
             }
-            let pu = verts[u].rep;
-            let pv = verts[v].rep;
+            let pu = at(&verts[u]);
+            let pv = at(&verts[v]);
             let ab = pv.sub(pu);
             let len_sq = ab.norm_sq();
             if len_sq <= 1e-20 {
@@ -2469,7 +2521,7 @@ fn consolidate_3d_complex(
                 if w == u || w == v {
                     continue;
                 }
-                let pw = verts[w].rep;
+                let pw = at(&verts[w]);
                 if pw.y < min_y || pw.y > max_y || pw.z < min_z || pw.z > max_z {
                     continue;
                 }
@@ -2479,13 +2531,18 @@ fn consolidate_3d_complex(
                 if pw.sub(pu).norm_sq() <= tol_sq || pw.sub(pv).norm_sq() <= tol_sq {
                     continue;
                 }
+                // Distance from the edge's line that counts as on the edge.
+                let line_tol_sq = if split_only { on_edge_tol_sq } else { tol_sq };
 
                 let t = pw.sub(pu).dot(ab) / len_sq;
                 let mut split_t = None;
-                if t > 1e-5 && t < 1.0 - 1e-5 {
+                // Open interval only: the endpoint-distance check above already rejects points
+                // near u or v in absolute terms. A relative margin here (e.g. 1e-5) would drop
+                // T-junctions a few 1e-5 from the end of a long edge and leave chords dangling.
+                if t > 0.0 && t < 1.0 {
                     let proj = pu.add(ab.scale(t));
                     let d_sq = pw.sub(proj).norm_sq();
-                    if d_sq <= tol_sq {
+                    if d_sq <= line_tol_sq {
                         split_t = Some(t);
                     }
                 }
@@ -2512,11 +2569,11 @@ fn consolidate_3d_complex(
                             continue;
                         }
                         let t2 = ((w2.x - a2.x) * dx + (w2.y - a2.y) * dy) / l2;
-                        if t2 > 1e-5 && t2 < 1.0 - 1e-5 {
+                        if t2 > 0.0 && t2 < 1.0 {
                             let px = a2.x + t2 * dx;
                             let py = a2.y + t2 * dy;
                             let d2_sq = (w2.x - px) * (w2.x - px) + (w2.y - py) * (w2.y - py);
-                            if d2_sq <= tol_sq {
+                            if d2_sq <= line_tol_sq {
                                 split_t = Some(t2);
                                 break;
                             }
@@ -2561,6 +2618,9 @@ fn consolidate_3d_complex(
         });
 
         for idx_a in 0..sorted_e_step5.len() {
+            if split_only {
+                break;
+            }
             let e1 = sorted_e_step5[idx_a].1;
             let max1_x_bound = edge_aabb[e1][1];
 
@@ -2711,7 +2771,7 @@ fn consolidate_3d_complex(
             }
         }
 
-        if !changed {
+        if !changed && !split_only {
             break;
         }
         if iter >= 0 {
@@ -2729,7 +2789,16 @@ fn consolidate_3d_complex(
                     next_active[v] = true;
                 }
             }
-            *vert_active = next_active;
+            if split_only {
+                // The split pass merged nothing, so every vertex active on entry still needs its
+                // merge pass: widen the active set instead of replacing it.
+                vert_active.resize(verts.len(), true);
+                for (a, &n) in vert_active.iter_mut().zip(&next_active) {
+                    *a |= n;
+                }
+            } else {
+                *vert_active = next_active;
+            }
         }
     }
 
@@ -2863,13 +2932,14 @@ fn compute_patch_interior_sample_2d(
             let a023 = cross_2d(p0, p2, p3);
             let a013 = cross_2d(p0, p1, p3);
             let a123 = cross_2d(p1, p2, p3);
-            let tri = if a012 > 1e-11 && a023 > 1e-11 {
+            let cross_eps = 2.0 * pl.area_eps;
+            let tri = if a012 > cross_eps && a023 > cross_eps {
                 if a012 >= a023 {
                     Some((p0, p1, p2))
                 } else {
                     Some((p0, p2, p3))
                 }
-            } else if a013 > 1e-11 && a123 > 1e-11 {
+            } else if a013 > cross_eps && a123 > cross_eps {
                 if a013 >= a123 {
                     Some((p0, p1, p3))
                 } else {
@@ -2902,11 +2972,15 @@ fn compute_patch_interior_sample_2d(
         .map(|&v| pl.project_2d(verts[v as usize].rep))
         .collect();
     if holes_vids.is_empty() && n >= 5 {
+        // Take the incentre of the fattest ear (largest inradius), not the first one found: a
+        // sliver ear puts the sample within snapping distance of the patch boundary, where the
+        // input faces may disagree with the snapped patch about which side the sample is on.
+        let mut best: Option<(f64, Point2D)> = None;
         for i in 0..n {
             let a = outer_2d[(i + n - 1) % n];
             let b = outer_2d[i];
             let c = outer_2d[(i + 1) % n];
-            if cross_2d(a, b, c) <= 1e-11 {
+            if cross_2d(a, b, c) <= 2.0 * pl.area_eps {
                 continue;
             }
             let mut ear_ok = true;
@@ -2924,17 +2998,21 @@ fn compute_patch_interior_sample_2d(
                 let lb = (c.x - a.x).hypot(c.y - a.y);
                 let lc = (a.x - b.x).hypot(a.y - b.y);
                 let perim = la + lb + lc;
-                if perim > 1e-12 {
-                    return Point2D {
+                if perim <= 1e-12 {
+                    continue;
+                }
+                let inradius = cross_2d(a, b, c) / perim;
+                if best.map_or(true, |(r, _)| inradius > r) {
+                    let incentre = Point2D {
                         x: (la * a.x + lb * b.x + lc * c.x) / perim,
                         y: (la * a.y + lb * b.y + lc * c.y) / perim,
                     };
+                    best = Some((inradius, incentre));
                 }
-                return Point2D {
-                    x: (a.x + b.x + c.x) * (1.0 / 3.0),
-                    y: (a.y + b.y + c.y) * (1.0 / 3.0),
-                };
             }
+        }
+        if let Some((_, incentre)) = best {
+            return incentre;
         }
     }
     let holes_2d: Vec<Vec<Point2D>> = holes_vids
@@ -3177,9 +3255,9 @@ fn extract_plane_face_patches_3d(
             }
             let pts_2d: Vec<Point2D> = sv.iter().map(|&vid| v_2d[to_lv(vid)]).collect();
             let area = signed_area_2d_pts(&pts_2d);
-            if area > 1e-11 {
+            if area > pl.area_eps {
                 outer_cycles.push((sv, se, area));
-            } else if area < -1e-11 {
+            } else if area < -pl.area_eps {
                 hole_cycles.push((sv, se, area.abs()));
             }
         }
@@ -3219,7 +3297,7 @@ fn extract_plane_face_patches_3d(
         let mut best_idx = None;
         let mut best_area = f64::INFINITY;
         for (o_idx, (_, _, o_area)) in outer_cycles.iter().enumerate() {
-            if *o_area <= h_area + 1e-11 {
+            if *o_area <= h_area + pl.area_eps {
                 continue;
             }
             if loops_winding_2d(test_pt, core::slice::from_ref(&outer_2d_loops[o_idx])) != 0
@@ -3244,7 +3322,7 @@ fn extract_plane_face_patches_3d(
             let h_pts: Vec<Point2D> = h_ring.iter().map(|&vid| v_2d[to_lv(vid)]).collect();
             net_area -= signed_area_2d_pts(&h_pts).abs();
         }
-        if net_area <= 1e-11 {
+        if net_area <= pl.area_eps {
             continue;
         }
 
@@ -4248,9 +4326,9 @@ fn unify_coplanar_patches_3d(
         for ring in simple_rings {
             let pts_2d: Vec<Point2D> = ring.iter().map(|&vid| v_2d[to_lv(vid)]).collect();
             let area = signed_area_2d_pts(&pts_2d);
-            if area > 1e-11 {
+            if area > pl.area_eps {
                 shells.push((ring, area));
-            } else if area < -1e-11 {
+            } else if area < -pl.area_eps {
                 holes.push((ring, area.abs()));
             }
         }
@@ -4285,7 +4363,7 @@ fn unify_coplanar_patches_3d(
                 let mut best_s = 0usize;
                 let mut best_area = f64::INFINITY;
                 for (s_idx, (_, s_area)) in shells.iter().enumerate() {
-                    if *s_area <= h_area + 1e-11 {
+                    if *s_area <= h_area + pl.area_eps {
                         continue;
                     }
                     if loops_winding_2d(test_pt, core::slice::from_ref(&shells_2d[s_idx])) != 0
