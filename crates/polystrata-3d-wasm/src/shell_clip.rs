@@ -8,8 +8,9 @@
 
 use super::*;
 
-/// A side of a shell: `Front` is where its face normals point, `Back` the other side.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// A side of a shell: `Front` is where its face normals point, `Back` the other side. `Front`
+/// orders before `Back`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ShellSide {
     Front,
     Back,
