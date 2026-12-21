@@ -39,11 +39,11 @@ import {
   createBox,
   extrudePolygon,
   transformSolid,
-  initpolystrata-3d,
+  initPolystrata3D,
 } from "polystrata-3d";
 
 // Optional on Node.js / Bun / Deno / Web Workers; recommended once at startup on browser main threads:
-await initpolystrata-3d();
+await initPolystrata3D();
 
 const boxA = createBox([-5, -5, -5], [5, 5, 5]);
 const boxB = createBox([0, 0, 0], [8, 8, 8]);
@@ -64,6 +64,78 @@ let opts = KernelOptions::default();
 let res = difference(&solid_a, &solid_b, opts);
 assert_eq!(res.unmatched_half_edge_count, 0);
 ```
+
+---
+
+## Surface clipping
+
+Two more operations work with open surfaces (any set of planar faces, called a `Surface3D`):
+
+| Operation | TypeScript | Rust | What you get |
+| :--- | :--- | :--- | :--- |
+| Cut a surface by a solid | `clipSurface(surface, solid, options?)` | `clip_surface_by_solid(&surface, &solid, opts)` | The surface pieces **inside** the solid, **outside** it, and lying **on its boundary**. |
+| Cut a solid by a shell | `splitSolidByShell(solid, shell, options?)` | `split_solid_by_shell(&solid, &shell, opts)` | The part of the solid in **front** of the shell and the part **behind** it. |
+
+These operations do not throw on bad geometry. They return a result and a list of [diagnostics](#diagnostics). Every output face names the input face it came from as a `SourceRef` `{ body, face }`: `body` is the argument position (`0` or `1`) and `face` is the index in that argument's `faces`.
+
+### `clipSurface`
+
+```ts
+import { clipSurface, computeLoopNormal, createBox } from "polystrata-3d";
+
+const block = createBox([0, 0, 0], [10, 10, 3]);
+// A sloped canopy, z = 2 + 0.14 x, normal up. It goes in through the panel x = 0 and out through the lid.
+const outer = [
+  { x: -1, y: -1, z: 1.86 },
+  { x: 11, y: -1, z: 3.54 },
+  { x: 11, y: 11, z: 3.54 },
+  { x: -1, y: 11, z: 1.86 },
+];
+const canopy = { faces: [{ outer, holes: [], normal: computeLoopNormal(outer) }] };
+
+const { inside, outside, onBoundary, onBoundarySameNormal, diagnostics } = clipSurface(canopy, block);
+console.log(inside.totalArea);         // 72.125 (the canopy inside the block)
+console.log(inside.source);            // [{ body: 0, face: 0 }]: each piece names the canopy face it came from
+console.log(inside.boundaryEdgeCount); // 4 (the pieces are open sheets)
+```
+
+- Each group (`inside`, `outside`, `onBoundary`) is a `SurfacePieces3D`: its faces, their sources and triangles, and its area and counts.
+- A surface piece that lies on a face of the solid, or closer to it than the snap tolerance, goes to `onBoundary`. `onBoundarySameNormal[i]` tells you if face `i` of `onBoundary` points the same way as the solid face under it.
+- Inside and outside follow `options.windingRule` applied to the solid's winding number. Which group a piece goes to depends only on the solid, not on the orientation of the surface's faces.
+
+### `splitSolidByShell`
+
+```ts
+import { splitSolidByShell } from "polystrata-3d";
+
+const { front, back } = splitSolidByShell(block, canopy);
+console.log(front.result.totalVolume); // 35.714 (above the canopy: the canopy's normals point up)
+console.log(back.result.totalVolume);  // 264.286
+console.log(front.result.unmatchedHalfEdgeCount); // 0: each side is a closed solid
+```
+
+- `front` is the side the shell's face normals point to. Each side is a `ShellClipResult3D`: `result` (a `BRepResult3D`, watertight for a closed input solid), `uncutShellArea` and `diagnostics`.
+- The two sides come from the same cells, so they share their cut faces exactly, and their volumes add up to the solid's volume.
+- The parts of the shell outside the solid are trimmed away. Where the shell stops inside the solid, the solid is cut only where the shell really separates it (see `partialCut`).
+
+### Input rules
+
+- **Surface for `clipSurface`:** any planar faces. They do not need to be connected, closed or consistently oriented. A face can have holes. Faces of the same surface can overlap: overlaps with the same orientation are kept once; overlaps with opposite orientations cancel (see `oppositeDuplicateFaces`).
+- **Shell for `splitSolidByShell`:** planar faces that join along shared edges. The two faces of a shared edge must have the same end points, up to the snap tolerance (`snapTolerance`). A gap larger than the tolerance is not closed, and the shell does not cut there (see `partialCut`). All faces must be oriented the same way, so that their normals point to the same side (see `misorientedShell`). The kernel does not repair shells: orienting faces and closing gaps is your job.
+- **Solid:** as for the Booleans, a closed solid. Inside follows `windingRule`.
+
+### Diagnostics
+
+A `Diagnostic` is `{ code, sources, measure }`: the input faces involved and a size for the problem. The codes are strings in TypeScript and `DiagnosticCode` variants in Rust (`OppositeDuplicateFaces`, ...).
+
+| Code | Operation | Meaning | `sources` | `measure` |
+| :--- | :--- | :--- | :--- | :--- |
+| `oppositeDuplicateFaces` | `clipSurface` | Two overlapping faces of the surface have opposite orientations and cancel each other: the overlap is in no output group. One per pair of faces. | The two faces. | The overlap area. |
+| `misorientedShell` | `splitSolidByShell` | The shell faces that bound one part of the solid disagree about which side is front. The side with more shell area wins (a tie goes to `back`). One per such part. | The shell faces that disagree, the losing side's first. | The losing side's shell area. |
+| `partialCut` | `splitSolidByShell` | Part of the shell separates nothing: it stops inside the solid, has a gap, or lies inside the solid without reaching its boundary. The solid is cut only where the shell separates it. At most one per result. | The shell faces involved. | The shell area that separated nothing (`uncutShellArea`). |
+| `untouchedComponent` | `splitSolidByShell` | A separate part of the solid that the shell never reaches. It is put whole on the `back` side, so `front` + `back` is still the solid. One per such part. | The solid faces of that part. | Its volume. |
+
+Both sides of a split carry the same list. `splitSolidByShell` does not check the shell for opposite duplicate faces.
 
 ---
 

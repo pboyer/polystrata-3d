@@ -12,24 +12,43 @@
 import type {
   BooleanOp,
   BRepResult3D,
+  Diagnostic,
+  DiagnosticCode,
   Face3D,
   KernelOptions,
   Point3D,
+  SourceRef,
+  ShellClipResult3D,
+  ShellSide,
+  ShellSplitResult3D,
   Solid3D,
+  Surface3D,
+  SurfaceClipResult3D,
+  SurfacePieces3D,
   Triangle3D,
   TuplePoint3D,
   WasmBRep3DResult,
   WindingRule,
 } from "./types.js";
+import { readDiagnostics } from "./diagnostics.js";
 import { getWasm } from "./wasm-kernel.js";
 
 export type {
   BooleanOp,
   BRepResult3D,
+  Diagnostic,
+  DiagnosticCode,
   Face3D,
   KernelOptions,
   Point3D,
+  SourceRef,
+  ShellClipResult3D,
+  ShellSide,
+  ShellSplitResult3D,
   Solid3D,
+  Surface3D,
+  SurfaceClipResult3D,
+  SurfacePieces3D,
   Triangle3D,
   TuplePoint3D,
   WasmBRep3DResult,
@@ -300,20 +319,9 @@ function serializeSolidsToWasm(solids: readonly Solid3D[]): Float64Array {
   return buf;
 }
 
-function executeBRep3DInternal(
-  op: BooleanOp | "heal",
-  solids: readonly Solid3D[],
-  options?: KernelOptions,
-): BRepResult3D {
+/** Decode the kernel's face output buffers (coords, loop meta, normals, triangles). */
+function readOutputFaces(faceCount: number): { faces: Face3D[]; triangles: Triangle3D[] } {
   const wasm = getWasm();
-  serializeSolidsToWasm(solids);
-
-  const ruleCode = ruleToCode(options?.windingRule ?? "positive");
-  const snapTol = options?.snapTolerance ?? 0;
-  const simplify = (options?.simplifyCollinear ?? true) ? 1 : 0;
-
-  const faceCount = wasm.wasm_brep3d_execute(opToCode(op), ruleCode, snapTol, simplify);
-
   const coordsPtr = wasm.wasm_brep3d_get_out_coords_ptr();
   const coordsLen = wasm.wasm_brep3d_get_out_coords_len();
   const coords = new Float64Array(wasm.memory.buffer, coordsPtr, coordsLen);
@@ -389,6 +397,70 @@ function executeBRep3DInternal(
       faceIndex: trisBuf[base + 12] ?? 0,
     };
   }
+
+  return { faces, triangles };
+}
+
+/** `wasm_brep3d_get_out_group_stats_ptr`: per surface-clip group, these values in this order. */
+const GROUP_STATS = { stride: 4, area: 0, vertexCount: 1, edgeCount: 2, boundaryEdgeCount: 3 } as const;
+
+/** `wasm_brep3d_get_out_shell_side_stats_ptr`: per shell side, these values in this order. */
+const SHELL_SIDE_STATS = {
+  stride: 6,
+  volume: 0,
+  surfaceArea: 1,
+  vertexCount: 2,
+  edgeCount: 3,
+  unmatchedHalfEdgeCount: 4,
+  uncutShellArea: 5,
+} as const;
+
+/** `wasm_brep3d_split_solid_by_shell` side mask bits. */
+
+/** The kernel's option arguments, in its order: winding rule code, snap tolerance (0 = default), simplify flag. */
+function kernelOptionArgs(options?: KernelOptions): [rule: number, snapTolerance: number, simplify: number] {
+  return [
+    ruleToCode(options?.windingRule ?? "positive"),
+    options?.snapTolerance ?? 0,
+    (options?.simplifyCollinear ?? true) ? 1 : 0,
+  ];
+}
+
+/**
+ * Split decoded output into consecutive groups of `counts[g]` faces each. Triangles come sorted by
+ * face; each group gets its own, with `faceIndex` rebased to the group's faces.
+ */
+function sliceGroups(
+  faces: Face3D[],
+  triangles: Triangle3D[],
+  counts: ArrayLike<number>,
+): { faces: Face3D[]; triangles: Triangle3D[] }[] {
+  const groups: { faces: Face3D[]; triangles: Triangle3D[] }[] = [];
+  let first = 0;
+  let tri = 0;
+  for (let g = 0; g < counts.length; g++) {
+    const end = first + (counts[g] ?? 0);
+    const groupTriangles: Triangle3D[] = [];
+    while (tri < triangles.length && (triangles[tri]?.faceIndex ?? end) < end) {
+      const t = triangles[tri++]!;
+      groupTriangles.push({ ...t, faceIndex: t.faceIndex - first });
+    }
+    groups.push({ faces: faces.slice(first, end), triangles: groupTriangles });
+    first = end;
+  }
+  return groups;
+}
+
+function executeBRep3DInternal(
+  op: BooleanOp | "heal",
+  solids: readonly Solid3D[],
+  options?: KernelOptions,
+): BRepResult3D {
+  const wasm = getWasm();
+  serializeSolidsToWasm(solids);
+  const faceCount = wasm.wasm_brep3d_execute(opToCode(op), ...kernelOptionArgs(options));
+
+  const { faces, triangles } = readOutputFaces(faceCount);
 
   return {
     solid: { faces },
@@ -493,14 +565,11 @@ export function prepareBooleanTask3D(
 ): { run: (op: BooleanOp) => WasmBRep3DResult } {
   const wasm = getWasm();
   serializeSolidsToWasm([a, b]);
-
-  const ruleCode = ruleToCode(options?.windingRule ?? "positive");
-  const snapTol = options?.snapTolerance ?? 0;
-  const simplify = (options?.simplifyCollinear ?? true) ? 1 : 0;
+  const optionArgs = kernelOptionArgs(options);
 
   return {
     run: (op: BooleanOp): WasmBRep3DResult => {
-      const faceCount = wasm.wasm_brep3d_execute(opToCode(op), ruleCode, snapTol, simplify);
+      const faceCount = wasm.wasm_brep3d_execute(opToCode(op), ...optionArgs);
       const coordsPtr = wasm.wasm_brep3d_get_out_coords_ptr();
       const coordsLen = wasm.wasm_brep3d_get_out_coords_len();
       const loopMetaPtr = wasm.wasm_brep3d_get_out_loop_meta_ptr();
@@ -534,3 +603,109 @@ export function prepareBooleanTask3D(
 
 /** Alias for {@link prepareBooleanTask3D}. */
 export const prepareBooleanTask = prepareBooleanTask3D;
+
+/**
+ * Cut an open `surface` (planar faces) by a `solid` into the pieces inside the solid, outside it, and
+ * lying on its boundary. Inside/outside follows `options.windingRule` applied to the solid's winding
+ * number. Every output face carries a {@link SourceRef} to the surface face it was cut from
+ * (`body` is always `0`). Never throws on geometry: problems are listed in `diagnostics`.
+ */
+export function clipSurface(
+  surface: Surface3D,
+  solid: Solid3D,
+  options?: KernelOptions,
+): SurfaceClipResult3D {
+  const wasm = getWasm();
+  serializeSolidsToWasm([surface, solid]);
+  const faceCount = wasm.wasm_brep3d_clip_surface(...kernelOptionArgs(options));
+
+  const { faces, triangles } = readOutputFaces(faceCount);
+  const sourceBuf = new Uint32Array(
+    wasm.memory.buffer,
+    wasm.wasm_brep3d_get_out_face_source_ptr(),
+    faceCount * 2,
+  );
+  const counts = new Uint32Array(wasm.memory.buffer, wasm.wasm_brep3d_get_out_group_face_counts_ptr(), 3);
+  const stats = new Float64Array(
+    wasm.memory.buffer,
+    wasm.wasm_brep3d_get_out_group_stats_ptr(),
+    3 * GROUP_STATS.stride,
+  );
+
+  let first = 0;
+  const groups: SurfacePieces3D[] = sliceGroups(faces, triangles, counts).map((group, g) => {
+    const source: SourceRef[] = [];
+    for (let f = first; f < first + group.faces.length; f++) {
+      source.push({ body: sourceBuf[f * 2] ?? 0, face: sourceBuf[f * 2 + 1] ?? 0 });
+    }
+    first += group.faces.length;
+    const at = g * GROUP_STATS.stride;
+    return {
+      ...group,
+      source,
+      totalArea: stats[at + GROUP_STATS.area] ?? 0,
+      vertexCount: stats[at + GROUP_STATS.vertexCount] ?? 0,
+      edgeCount: stats[at + GROUP_STATS.edgeCount] ?? 0,
+      boundaryEdgeCount: stats[at + GROUP_STATS.boundaryEdgeCount] ?? 0,
+    };
+  });
+
+  const onBoundaryCount = counts[2] ?? 0;
+  const sameNormal = new Uint32Array(
+    wasm.memory.buffer,
+    wasm.wasm_brep3d_get_out_on_boundary_same_normal_ptr(),
+    onBoundaryCount,
+  );
+
+  return {
+    inside: groups[0]!,
+    outside: groups[1]!,
+    onBoundary: groups[2]!,
+    onBoundarySameNormal: Array.from(sameNormal, (v) => v !== 0),
+    diagnostics: readDiagnostics(),
+  };
+}
+
+/**
+ * Cut `solid` by an open `shell` (for example a canopy) into the part in front of it (where its face
+ * normals point) and the part behind it. Both come from the same cells, so they share their cut
+ * faces exactly. Shell pieces outside the solid are trimmed away. Never throws on geometry:
+ * problems are listed in `diagnostics`.
+ */
+export function splitSolidByShell(
+  solid: Solid3D,
+  shell: Surface3D,
+  options?: KernelOptions,
+): ShellSplitResult3D {
+  const wasm = getWasm();
+  serializeSolidsToWasm([solid, shell]);
+  const faceCount = wasm.wasm_brep3d_split_solid_by_shell(...kernelOptionArgs(options));
+  const { faces, triangles } = readOutputFaces(faceCount);
+  const counts = new Uint32Array(wasm.memory.buffer, wasm.wasm_brep3d_get_out_group_face_counts_ptr(), 3);
+  const stats = new Float64Array(
+    wasm.memory.buffer,
+    wasm.wasm_brep3d_get_out_shell_side_stats_ptr(),
+    2 * SHELL_SIDE_STATS.stride,
+  );
+  const diagnostics = readDiagnostics();
+
+  const groups = sliceGroups(faces, triangles, counts.subarray(0, 2));
+  const side = (s: number): ShellClipResult3D => {
+    const group = groups[s]!;
+    const at = s * SHELL_SIDE_STATS.stride;
+    return {
+      result: {
+        solid: { faces: group.faces },
+        triangles: group.triangles,
+        totalVolume: stats[at + SHELL_SIDE_STATS.volume] ?? 0,
+        totalSurfaceArea: stats[at + SHELL_SIDE_STATS.surfaceArea] ?? 0,
+        vertexCount: stats[at + SHELL_SIDE_STATS.vertexCount] ?? 0,
+        edgeCount: stats[at + SHELL_SIDE_STATS.edgeCount] ?? 0,
+        unmatchedHalfEdgeCount: stats[at + SHELL_SIDE_STATS.unmatchedHalfEdgeCount] ?? 0,
+      },
+      uncutShellArea: stats[at + SHELL_SIDE_STATS.uncutShellArea] ?? 0,
+      diagnostics: diagnostics.map((d) => ({ ...d, sources: [...d.sources] })),
+    };
+  };
+  return { front: side(0), back: side(1) };
+}
