@@ -69,12 +69,13 @@ assert_eq!(res.unmatched_half_edge_count, 0);
 
 ## Surface clipping
 
-Two more operations work with open surfaces (any set of planar faces, called a `Surface3D`):
+Three more operations work with open surfaces (any set of planar faces, called a `Surface3D`):
 
 | Operation | TypeScript | Rust | What you get |
 | :--- | :--- | :--- | :--- |
 | Cut a surface by a solid | `clipSurface(surface, solid, options?)` | `clip_surface_by_solid(&surface, &solid, opts)` | The surface pieces **inside** the solid, **outside** it, and lying **on its boundary**. |
 | Cut a solid by a shell | `splitSolidByShell(solid, shell, options?)` | `split_solid_by_shell(&solid, &shell, opts)` | The part of the solid in **front** of the shell and the part **behind** it. |
+| Split two surfaces by each other | `splitSurfaces(a, b, options?)` | `split_surfaces(&a, &b, opts)` | For each surface, its **Pieces**: the regions the other surface divides it into. |
 
 These operations do not throw on bad geometry. They return a result and a list of [diagnostics](#diagnostics). Every output face names the input face it came from as a `SourceRef` `{ body, face }`: `body` is the argument position (`0` or `1`) and `face` is the index in that argument's `faces`.
 
@@ -118,10 +119,38 @@ console.log(front.result.unmatchedHalfEdgeCount); // 0: each side is a closed so
 - The two sides come from the same cells, so they share their cut faces exactly, and their volumes add up to the solid's volume.
 - The parts of the shell outside the solid are trimmed away. Where the shell stops inside the solid, the solid is cut only where the shell really separates it (see `partialCut`).
 
+### `splitSurfaces`
+
+```ts
+import { splitSurfaces, computeLoopNormal } from "polystrata-3d";
+
+const quad = (outer) => ({ outer, holes: [], normal: computeLoopNormal(outer) });
+// A flat sheet at z = 0, and a panel on the plane x = 5 that stands on it from one side to the other.
+const sheet = {
+  faces: [quad([{ x: 0, y: 0, z: 0 }, { x: 10, y: 0, z: 0 }, { x: 10, y: 10, z: 0 }, { x: 0, y: 10, z: 0 }])],
+};
+const panel = {
+  faces: [quad([{ x: 5, y: -1, z: 0 }, { x: 5, y: 11, z: 0 }, { x: 5, y: 11, z: 2 }, { x: 5, y: -1, z: 2 }])],
+};
+
+const { a, b } = splitSurfaces(sheet, panel);
+console.log(a.split, a.pieceCount); // true 2: the panel's bottom edge divides the sheet
+console.log(b.split, b.pieceCount); // false 1: the sheet does not divide the panel
+console.log(a.borders[0]);          // [{ other: { body: 1, face: 0 }, side: "front" }]
+console.log(a.borders[1]);          // [{ other: { body: 1, face: 0 }, side: "back" }]
+```
+
+- Each side (`a`, `b`) is a `SurfaceSplitSide3D`. `pieces` holds its output faces (a `SurfacePieces3D`) and `piece[i]` is the Piece of face `i`. A Piece is a connected region of one input face left after the split; `pieceSource` names that face.
+- A surface is split only where the other one passes through it or rests an edge on it, from one side of a face to the other. A cut that ends inside a face splits nothing and leaves no trace.
+- `borders[p]` lists the faces of the other surface that Piece `p` meets, each with the side of that face the Piece lies on (`"front"` is where the face's normal points).
+- Where both surfaces cover the same area on the same plane, that area is a Piece of both, flagged in `overlap`. It has no border against the coplanar face.
+- `facets` groups the input faces that form one planar region: faces on the same plane, facing the same way and sharing an edge. `sourceFaceSplit[f]` tells you if input face `f` is divided. A Facet's `split` tells you if the region is divided, which is also the case when the cut runs exactly along the edge between two of its faces. The side's `split` is true when any Facet is split.
+
 ### Input rules
 
 - **Surface for `clipSurface`:** any planar faces. They do not need to be connected, closed or consistently oriented. A face can have holes. Faces of the same surface can overlap: overlaps with the same orientation are kept once; overlaps with opposite orientations cancel (see `oppositeDuplicateFaces`).
 - **Shell for `splitSolidByShell`:** planar faces that join along shared edges. The two faces of a shared edge must have the same end points, up to the snap tolerance (`snapTolerance`). A gap larger than the tolerance is not closed, and the shell does not cut there (see `partialCut`). All faces must be oriented the same way, so that their normals point to the same side (see `misorientedShell`). The kernel does not repair shells: orienting faces and closing gaps is your job.
+- **Surfaces for `splitSurfaces`:** the faces of each surface must meet only along shared edges. No face may cross, overlap or rest an edge inside another face of the same surface. The kernel does not check this: input that breaks it gives wrong Pieces without a diagnostic.
 - **Solid:** as for the Booleans, a closed solid. Inside follows `windingRule`.
 
 ### Diagnostics
@@ -130,7 +159,7 @@ A `Diagnostic` is `{ code, sources, measure }`: the input faces involved and a s
 
 | Code | Operation | Meaning | `sources` | `measure` |
 | :--- | :--- | :--- | :--- | :--- |
-| `oppositeDuplicateFaces` | `clipSurface` | Two overlapping faces of the surface have opposite orientations and cancel each other: the overlap is in no output group. One per pair of faces. | The two faces. | The overlap area. |
+| `oppositeDuplicateFaces` | `clipSurface`, `splitSurfaces` | Two overlapping faces of the surface have opposite orientations and cancel each other: the overlap is in no output group. One per pair of faces. | The two faces. | The overlap area. |
 | `misorientedShell` | `splitSolidByShell` | The shell faces that bound one part of the solid disagree about which side is front. The side with more shell area wins (a tie goes to `back`). One per such part. | The shell faces that disagree, the losing side's first. | The losing side's shell area. |
 | `partialCut` | `splitSolidByShell` | Part of the shell separates nothing: it stops inside the solid, has a gap, or lies inside the solid without reaching its boundary. The solid is cut only where the shell separates it. At most one per result. | The shell faces involved. | The shell area that separated nothing (`uncutShellArea`). |
 | `untouchedComponent` | `splitSolidByShell` | A separate part of the solid that the shell never reaches. It is put whole on the `back` side, so `front` + `back` is still the solid. One per such part. | The solid faces of that part. | Its volume. |
