@@ -17,8 +17,11 @@ export type WindingRule = "positive" | "nonZero" | "evenOdd";
 export interface KernelOptions {
   /**
    * Explicit base snap tolerance `r0` in world units.
-   * When omitted or `<= 0`, the kernel automatically selects a scale-aware tolerance
-   * (`1e-9 * boundingBoxDiagonal`) and caps vertex tolerance ball growth at `r_max = 4 * r0`.
+   * When omitted or `<= 0`, the kernel selects a scale-aware tolerance (`1e-8 * boundingBoxDiagonal`).
+   * A value below `1e-9 * boundingBoxDiagonal` is raised to that floor. Vertex tolerance balls grow
+   * to at most `r_max = 2 * r0`. (`boundingBoxDiagonal` is at least `1`.) Keep it well below the
+   * smallest feature of the model: a tolerance near the model's size collapses it, and the result
+   * comes back empty with no diagnostic.
    */
   snapTolerance?: number;
   /**
@@ -111,4 +114,164 @@ export interface WasmBRep3DResult {
   readonly loopMeta: Uint32Array;
   readonly faceNormals: Float64Array;
   readonly triangles: Float64Array;
+}
+
+/**
+ * An open (or closed) surface: any set of planar faces. Face order is the index reported in
+ * {@link SourceRef.face}.
+ *
+ * Preconditions, which the kernel does not check: every coordinate is finite (no `NaN` or
+ * `Infinity`) and of model scale. Input that breaks them can come back empty with no diagnostic.
+ * {@link splitSurfaces} also needs a Well-formed Surface (see its doc).
+ */
+export interface Surface3D {
+  faces: Face3D[];
+}
+
+/**
+ * Provenance of an output face: input `body` (its position in the operation's arguments, so `0`
+ * for the surface of `clipSurface`) and the index of the face in that body's input `faces`.
+ */
+export interface SourceRef {
+  body: number;
+  face: number;
+}
+
+/**
+ * One group of clipped surface pieces.
+ */
+export interface SurfacePieces3D {
+  faces: Face3D[];
+  /** One entry per face in `faces`: the input face it was cut from. */
+  source: SourceRef[];
+  /** Triangulation of `faces`; `faceIndex` indexes this group's `faces`. */
+  triangles: Triangle3D[];
+  totalArea: number;
+  vertexCount: number;
+  edgeCount: number;
+  /** Open (unmatched) edges of the group; greater than 0 for an open sheet. */
+  boundaryEdgeCount: number;
+}
+
+/** What a {@link Diagnostic} reports (one name per kernel wire code; see `DIAGNOSTIC_CODES`). */
+export type { DiagnosticCode } from "./diagnostics.js";
+import type { DiagnosticCode } from "./diagnostics.js";
+
+/**
+ * A problem found in the input. Operations never throw on geometry: they return a result plus a list
+ * of diagnostics.
+ */
+export interface Diagnostic {
+  code: DiagnosticCode;
+  /** The input faces involved. */
+  sources: SourceRef[];
+  /** A size for the problem (an area, a length, ...) as documented on the code, or `null`. */
+  measure: number | null;
+}
+
+/**
+ * Output of `clipSurface`: the surface cut into the pieces inside the solid, outside it, and lying
+ * on its boundary.
+ */
+export interface SurfaceClipResult3D {
+  inside: SurfacePieces3D;
+  outside: SurfacePieces3D;
+  onBoundary: SurfacePieces3D;
+  /** One entry per `onBoundary` face: does its normal agree with the solid face it lies on? */
+  onBoundarySameNormal: boolean[];
+  diagnostics: Diagnostic[];
+}
+
+/** Where a Piece meets a face of the other Surface, and which side of that face it lies on. */
+export interface Border3D {
+  /** The other Surface's face. */
+  other: SourceRef;
+  /**
+   * `"front"` when the Piece, where it meets that face, lies on the side the face's normal points
+   * to.
+   */
+  side: ShellSide;
+}
+
+/**
+ * One Facet of a Surface, inferred from the Surface's own faces: input faces on the same plane,
+ * facing the same way and sharing an edge where both have boundaries. Two separately drawn coplanar
+ * planes that meet along an edge are therefore one Facet.
+ */
+export interface Facet3D {
+  /** The input faces of the Facet, ascending. */
+  faces: number[];
+  /** Is the Facet Split: do its Pieces, joined across its Seams, form more than one region? */
+  split: boolean;
+}
+
+/**
+ * One side of `splitSurfaces`: the Pieces of one Surface, Split by the other. A Piece is a connected
+ * region of one Source face left after the Split; it never continues across a fold or a Seam.
+ *
+ * Per-face arrays (indexed like `pieces.faces`) and per-Piece arrays (indexed by Piece,
+ * `0..pieceCount`) are kept apart: a Piece is normally one face, but face assembly may divide a
+ * warped Piece into several faces at a high snap tolerance.
+ */
+export interface SurfaceSplitSide3D {
+  /** All output faces, in Piece order. `pieces.source[i]` is face `i`'s Source face. */
+  pieces: SurfacePieces3D;
+  /** Per face: its Piece (`0..pieceCount`). */
+  piece: number[];
+  /** The number of Pieces: the length of every per-Piece array. */
+  pieceCount: number;
+  /** Per Piece: its Source face. Pieces are ordered by Source face. */
+  pieceSource: SourceRef[];
+  /**
+   * Per Piece: is it an Overlap (both Surfaces cover it on the same plane, whatever their
+   * orientation)? An Overlap is its own Piece in both bodies.
+   */
+  overlap: boolean[];
+  /** Per Piece: its Facet (an index into `facets`). */
+  pieceFacet: number[];
+  /**
+   * Per Piece: its Borders, without duplicates, sorted by `other` then side (`"front"` first). A
+   * Piece has no Border against a coplanar face (an Overlap) nor along an Incomplete cut.
+   */
+  borders: Border3D[][];
+  /** Per input face: is the Source face Split (divided into two or more Pieces)? */
+  sourceFaceSplit: boolean[];
+  /**
+   * The Facets of the Surface, ordered by their first face. Every input face is in exactly one (a
+   * degenerate face is a Facet of its own).
+   */
+  facets: Facet3D[];
+  /** Is the Surface Split anywhere: any Facet Split. */
+  split: boolean;
+}
+
+/**
+ * Output of `splitSurfaces`: the Pieces of each Surface, Split by the other. `a` is body 0 and `b`
+ * body 1 in every {@link SourceRef}.
+ */
+export interface SurfaceSplitResult3D {
+  a: SurfaceSplitSide3D;
+  b: SurfaceSplitSide3D;
+  diagnostics: Diagnostic[];
+}
+
+/** A side of a shell: `"front"` is where its face normals point, `"back"` the other side. */
+export type ShellSide = "front" | "back";
+
+/** One side of a solid cut by a shell (`splitSolidByShell`). */
+export interface ShellClipResult3D {
+  /** Watertight (`unmatchedHalfEdgeCount === 0`) for a closed input solid. */
+  result: BRepResult3D;
+  /**
+   * Shell area inside the solid that separates nothing (pieces that end or float inside it). When
+   * non-zero, a `partialCut` diagnostic carries the same area.
+   */
+  uncutShellArea: number;
+  diagnostics: Diagnostic[];
+}
+
+/** Output of `splitSolidByShell`: both sides, cut from the same cells. */
+export interface ShellSplitResult3D {
+  front: ShellClipResult3D;
+  back: ShellClipResult3D;
 }

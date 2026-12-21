@@ -27,6 +27,20 @@
 //!    degree-2 collinear vertices, and splits any high-tolerance warped face along boundary-vertex
 //!    diagonals into strictly planar triangles (Option B).
 
+mod arrangement;
+mod shell_clip;
+mod surface_clip;
+mod surface_split;
+
+#[cfg(test)]
+mod test_support;
+
+pub use shell_clip::{split_solid_by_shell, ShellClipResult3D, ShellSide};
+pub use surface_clip::{clip_surface_by_solid, SurfaceClipResult3D, SurfacePieces3D};
+pub use surface_split::{
+    split_surfaces, Border3D, Facet3D, SurfaceSplitResult3D, SurfaceSplitSide3D,
+};
+
 /// A 2D point in double-precision (`f64`) carrier-plane coordinates.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Point2D {
@@ -93,8 +107,9 @@ impl BooleanOp {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct KernelOptions {
     /// Base snap tolerance `r₀`.
-    /// When `None`, the kernel automatically selects a scale-aware tolerance
-    /// (`1e-9 × bounding_box_diagonal`) and caps vertex tolerance ball growth at `r_max = 4 × r₀`.
+    /// When `None`, the kernel selects a scale-aware tolerance (`1e-8 × bounding_box_diagonal`).
+    /// A value below `1e-9 × bounding_box_diagonal` is raised to that floor. Vertex tolerance
+    /// balls grow to at most `r_max = 2 × r₀`. (`bounding_box_diagonal` is at least `1`.)
     pub snap_tolerance: Option<f64>,
     /// Winding rule used to determine inside/outside for each input solid.
     /// Defaults to [`WindingRule::Positive`].
@@ -425,6 +440,85 @@ pub struct BRepResult3D {
     pub unmatched_half_edge_count: usize,
 }
 
+/// How the kernel reads an input body.
+///
+/// A `Solid` bounds a volume: its faces are meant to close up, and points get a winding number from it.
+/// A `Surface` is any set of planar faces, open or not: it is cut and classified, never used to bound
+/// a volume, so its own (non-integer) winding number is never read.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BodyKind {
+    #[default]
+    Solid,
+    Surface,
+}
+
+/// An open (or closed) surface: any set of planar faces. Face order is the provenance index
+/// reported in [`SourceRef::face`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Surface3D {
+    pub faces: Vec<Face3D>,
+}
+
+impl Surface3D {
+    pub fn new(faces: Vec<Face3D>) -> Self {
+        Self { faces }
+    }
+}
+
+/// Provenance of an output face: input body `body` (its position in the operation's argument list)
+/// and the index of the face in that body's input `faces`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceRef {
+    pub body: u32,
+    pub face: u32,
+}
+
+/// What a [`Diagnostic`] reports. Codes are stable: `code as u32` is the WASM / TypeScript wire value.
+///
+/// To add a code: add a variant with the next wire number, list it in [`DiagnosticCode::ALL`], and
+/// add its name to `DIAGNOSTIC_CODES` in `src/diagnostics.ts` (a Vitest test fails until you do).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum DiagnosticCode {
+    /// Two overlapping faces of one surface with opposite orientation cancel each other: the
+    /// overlap is in no output group. `sources` are the two faces; `measure` is the overlap area.
+    OppositeDuplicateFaces = 1,
+    /// Shell clipping: the shell faces bounding one volume cell disagree about which side of the
+    /// shell the cell is on (mixed face winding). The side with more bounding shell area wins.
+    /// `sources` are the disagreeing shell faces, the losing side's first; `measure` is the
+    /// losing side's area.
+    MisorientedShell = 2,
+    /// Part of a shell inside the solid separates nothing (it ends mid-block, or floats inside), so
+    /// it cuts nothing there. `sources` are the shell faces involved; `measure` is that area (the
+    /// `uncut_shell_area` of the result).
+    PartialCut = 3,
+    /// A connected part of the solid that the shell never reaches. It is kept whole on the shell's
+    /// `Back` side, so front + back is still the whole solid. `sources` are its solid faces;
+    /// `measure` is its volume.
+    UntouchedComponent = 4,
+}
+
+impl DiagnosticCode {
+    /// Every code, in wire order. Wire values are `1..=ALL.len()`.
+    pub const ALL: &'static [DiagnosticCode] = &[
+        DiagnosticCode::OppositeDuplicateFaces,
+        DiagnosticCode::MisorientedShell,
+        DiagnosticCode::PartialCut,
+        DiagnosticCode::UntouchedComponent,
+    ];
+}
+
+/// A problem found in the input. Operations never fail on geometry: they return a result plus a
+/// list of diagnostics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Diagnostic {
+    pub code: DiagnosticCode,
+    /// The input faces involved.
+    pub sources: Vec<SourceRef>,
+    /// A size for the problem (an area, a length, ...), as documented on the code.
+    pub measure: Option<f64>,
+}
+
 #[inline]
 fn signed_area_2d_arr(pts: &[[f64; 2]]) -> f64 {
     let n = pts.len();
@@ -540,6 +634,17 @@ struct CanonicalPlane {
     d: f64,
     min_pt: Point3D,
     max_pt: Point3D,
+    /// Loops on this plane with |signed area| at or below this are degenerate (zero area). See
+    /// [`degenerate_area_tol`].
+    area_eps: f64,
+}
+
+/// The area below which a 2D loop counts as degenerate: the larger of the snap scale `r0^2` (a
+/// loop that small has no interior wider than the snap radius anywhere) and the shoelace round-off
+/// for coordinates up to `diagonal` (`64 eps diagonal^2`). It scales with the model, so a valid
+/// face far below any absolute constant but well above snap size keeps its area.
+fn degenerate_area_tol(r0: f64, diagonal: f64) -> f64 {
+    (r0 * r0).max(64.0 * f64::EPSILON * diagonal * diagonal)
 }
 
 impl CanonicalPlane {
@@ -562,6 +667,8 @@ impl CanonicalPlane {
 
 struct NormalizedInputFace {
     body_index: usize,
+    /// Index of the source face within its input body (provenance for clip outputs).
+    face_index: usize,
     plane_id: usize,
     orient_sign: i32,
     area_2d: f64,
@@ -569,6 +676,16 @@ struct NormalizedInputFace {
     loops_3d: Vec<Vec<Point3D>>,
     min_pt: Point3D,
     max_pt: Point3D,
+}
+
+impl NormalizedInputFace {
+    /// The input face this was normalized from, as reported in outputs and diagnostics.
+    fn source_ref(&self) -> SourceRef {
+        SourceRef {
+            body: self.body_index as u32,
+            face: self.face_index as u32,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1326,6 +1443,23 @@ fn triangle_solid_angle_turns(p: Point3D, a: Point3D, b: Point3D, c: Point3D) ->
     half_omega / (2.0 * core::f64::consts::PI)
 }
 
+/// The generalized winding number (in turns, unrounded) of `faces` at `p`: the sum of their
+/// [`face_solid_angle_turns`]. Faces on the planes in `skip_planes` are left out: pass the planes
+/// `p` lies on (a patch's `merged_planes`). Such a face subtends nothing from a point exactly on
+/// its plane, but up to a half turn from one a snap radius off it.
+fn winding_at<'a>(
+    p: Point3D,
+    faces: impl IntoIterator<Item = &'a NormalizedInputFace>,
+    planes: &[CanonicalPlane],
+    skip_planes: &[usize],
+) -> f64 {
+    faces
+        .into_iter()
+        .filter(|nf| !skip_planes.contains(&nf.plane_id))
+        .map(|nf| face_solid_angle_turns(p, nf, &planes[nf.plane_id]))
+        .sum()
+}
+
 /// Evaluate the exact solid angle (in turns `Ω / 4π`) subtended by a planar face `nf` on plane `pl`
 /// from 3D query point `p`. Uses direct spherical triangle evaluation for triangles/quads (1 `atan2`
 /// for triangles, 2 for quads) and orthogonal projection `p_perp` as the fan apex for general polygons
@@ -1913,10 +2047,29 @@ fn inject_face_plane_chords_3d(
         let in_other = point_in_or_near_face_2d(mid, &other_nf.loops_2d, winding_rule, 1e-7);
         let mid_3d = other_pl.unproject_3d(mid.x, mid.y);
         let mid_target_2d = target_pl.project_2d(mid_3d);
+        // A piece counts as inside the target when its midpoint is inside a target face, or near
+        // its boundary with both ends within r0 of the face too (a chord running along the
+        // boundary). A piece whose midpoint is merely near while an end leaves the face is an
+        // overshoot: keeping it would end the chord up to `2 * near_tol` (`near_tol` is at least
+        // 1e-7) outside the face, beyond the r0 at which Stage 2 joins it to the boundary edge
+        // it crosses.
+        let e0_3d = other_pl.unproject_3d(p0.x, p0.y);
+        let e1_3d = other_pl.unproject_3d(p1.x, p1.y);
         let in_target = target_plane_faces.iter().any(|&tf_idx| {
             let tf = &norm_faces[tf_idx];
-            aabb_overlap_3d(other_nf.min_pt, other_nf.max_pt, tf.min_pt, tf.max_pt, r0)
-                && point_in_or_near_face_2d(mid_target_2d, &tf.loops_2d, winding_rule, near_tol)
+            if !aabb_overlap_3d(other_nf.min_pt, other_nf.max_pt, tf.min_pt, tf.max_pt, r0) {
+                return false;
+            }
+            let w = loops_winding_2d(mid_target_2d, &tf.loops_2d);
+            if w != 0 && winding_rule.apply(w as f64) {
+                return true;
+            }
+            let near = |pt: Point2D, tol: f64| {
+                point_in_or_near_face_2d(pt, &tf.loops_2d, winding_rule, tol)
+            };
+            near(mid_target_2d, near_tol)
+                && near(target_pl.project_2d(e0_3d), r0)
+                && near(target_pl.project_2d(e1_3d), r0)
         });
         let inside = in_other && in_target;
 
@@ -2158,6 +2311,7 @@ fn project_vertices_to_carrier_planes_3d(
     }
 }
 
+
 /// Stage 2: Coupled 3D 0-Stratum & 1-Stratum Fixpoint Consolidation.
 fn consolidate_3d_complex(
     verts: &mut Vec<Vert3D>,
@@ -2181,6 +2335,12 @@ fn consolidate_3d_complex(
     let mut sorted_e_step5: Vec<(f64, usize)> = Vec::new();
 
     for iter in 0..32 {
+        // The first pass only splits edges at the vertices lying on them (to rounding, see
+        // `on_edge_tol` in step 4), before anything moves. Merging first (steps 1-3) can move an
+        // edge's endpoint by up to `r_max`, swinging the edge away from a vertex that lay exactly
+        // on it (a Stage 1b chord ending on a face boundary), and the edge is then never split
+        // there. Snapped T-junctions and crossings wait for the regular passes.
+        let split_only = iter == 0;
         let mut changed = false;
         vert_active.resize(verts.len(), true);
         if vert_adj.len() < verts.len() {
@@ -2231,6 +2391,9 @@ fn consolidate_3d_complex(
 
         let mut cand_js: Vec<usize> = Vec::with_capacity(16);
         for i in 0..nv {
+            if split_only {
+                break;
+            }
             if !verts[i].alive || !vert_active[i] {
                 continue;
             }
@@ -2295,6 +2458,9 @@ fn consolidate_3d_complex(
         // 2. Micro-Edge Contraction & Endpoint Remap
         let ne = edges.len();
         for e_idx in 0..ne {
+            if split_only {
+                break;
+            }
             if !edges[e_idx].alive {
                 continue;
             }
@@ -2361,6 +2527,9 @@ fn consolidate_3d_complex(
         // 3. Deduplicate Coincident Undirected Edges `{v0, v1}` in O(E log E)
         sorted_e_step3.clear();
         for i in 0..edges.len() {
+            if split_only {
+                break;
+            }
             if !edges[i].alive {
                 continue;
             }
@@ -2421,12 +2590,18 @@ fn consolidate_3d_complex(
         edge_splits.resize(edges.len(), Vec::new());
 
         // 4. Ball-Tube 3D & Co-Carrier 2D T-Junction Splits (1D X-Sorted Sweep-and-Prune)
+        // In the split-only pass a vertex splits an edge only if it lies on it to rounding.
+        // It also reads input positions (`pos`), not representatives: Step 0 may already have
+        // projected a vertex off the boundary edge it lies on, onto the corner of its planes.
+        let on_edge_tol = 1e-6 * r0;
+        let on_edge_tol_sq = on_edge_tol * on_edge_tol;
+        let at = |v: &Vert3D| if split_only { v.pos } else { v.rep };
         let cur_nv = verts.len();
         let cur_ne = edges.len();
         sorted_v_step4.clear();
         for w in 0..cur_nv {
             if verts[w].alive && vert_active[w] {
-                sorted_v_step4.push((verts[w].rep.x, w));
+                sorted_v_step4.push((at(&verts[w]).x, w));
             }
         }
         sorted_v_step4.sort_unstable_by(|a, b| {
@@ -2442,8 +2617,8 @@ fn consolidate_3d_complex(
             if !vert_active[u] && !vert_active[v] {
                 continue;
             }
-            let pu = verts[u].rep;
-            let pv = verts[v].rep;
+            let pu = at(&verts[u]);
+            let pv = at(&verts[v]);
             let ab = pv.sub(pu);
             let len_sq = ab.norm_sq();
             if len_sq <= 1e-20 {
@@ -2464,7 +2639,7 @@ fn consolidate_3d_complex(
                 if w == u || w == v {
                     continue;
                 }
-                let pw = verts[w].rep;
+                let pw = at(&verts[w]);
                 if pw.y < min_y || pw.y > max_y || pw.z < min_z || pw.z > max_z {
                     continue;
                 }
@@ -2474,13 +2649,18 @@ fn consolidate_3d_complex(
                 if pw.sub(pu).norm_sq() <= tol_sq || pw.sub(pv).norm_sq() <= tol_sq {
                     continue;
                 }
+                // Distance from the edge's line that counts as on the edge.
+                let line_tol_sq = if split_only { on_edge_tol_sq } else { tol_sq };
 
                 let t = pw.sub(pu).dot(ab) / len_sq;
                 let mut split_t = None;
-                if t > 1e-5 && t < 1.0 - 1e-5 {
+                // Open interval only: the endpoint-distance check above already rejects points
+                // near u or v in absolute terms. A relative margin here (e.g. 1e-5) would drop
+                // T-junctions a few 1e-5 from the end of a long edge and leave chords dangling.
+                if t > 0.0 && t < 1.0 {
                     let proj = pu.add(ab.scale(t));
                     let d_sq = pw.sub(proj).norm_sq();
-                    if d_sq <= tol_sq {
+                    if d_sq <= line_tol_sq {
                         split_t = Some(t);
                     }
                 }
@@ -2507,11 +2687,11 @@ fn consolidate_3d_complex(
                             continue;
                         }
                         let t2 = ((w2.x - a2.x) * dx + (w2.y - a2.y) * dy) / l2;
-                        if t2 > 1e-5 && t2 < 1.0 - 1e-5 {
+                        if t2 > 0.0 && t2 < 1.0 {
                             let px = a2.x + t2 * dx;
                             let py = a2.y + t2 * dy;
                             let d2_sq = (w2.x - px) * (w2.x - px) + (w2.y - py) * (w2.y - py);
-                            if d2_sq <= tol_sq {
+                            if d2_sq <= line_tol_sq {
                                 split_t = Some(t2);
                                 break;
                             }
@@ -2556,6 +2736,9 @@ fn consolidate_3d_complex(
         });
 
         for idx_a in 0..sorted_e_step5.len() {
+            if split_only {
+                break;
+            }
             let e1 = sorted_e_step5[idx_a].1;
             let max1_x_bound = edge_aabb[e1][1];
 
@@ -2706,7 +2889,7 @@ fn consolidate_3d_complex(
             }
         }
 
-        if !changed {
+        if !changed && !split_only {
             break;
         }
         if iter >= 0 {
@@ -2724,7 +2907,16 @@ fn consolidate_3d_complex(
                     next_active[v] = true;
                 }
             }
-            *vert_active = next_active;
+            if split_only {
+                // The split pass merged nothing, so every vertex active on entry still needs its
+                // merge pass: widen the active set instead of replacing it.
+                vert_active.resize(verts.len(), true);
+                for (a, &n) in vert_active.iter_mut().zip(&next_active) {
+                    *a |= n;
+                }
+            } else {
+                *vert_active = next_active;
+            }
         }
     }
 
@@ -2742,8 +2934,25 @@ struct FacePatch3D {
     holes_vids: Vec<Vec<u32>>,
     sample_2d: Point2D,
     area_2d: f64,
+    /// Net winding change per body across the patch (back to front). For a `Surface` body it is
+    /// reduced to its sign: a sheet exported twice is still one sheet.
     delta_w: Vec<i32>,
+    /// The `Surface`-body input faces covering the patch, as `(nf_idx, orient_sign)` relative to
+    /// this patch's frame. Empty when no surface body is involved (all Booleans). Kept even when
+    /// faces cancel, so the cancellation can be reported (see `opposite_duplicate_diagnostics`).
+    surface_faces: Vec<(usize, i32)>,
+    /// A patch whose windings all cancelled is emitted dead (when `surface_faces` is non-empty).
     alive: bool,
+}
+
+/// Reduce each `Surface` body's net winding change to its sign (`delta_w` is indexed by body).
+#[inline]
+fn reduce_surface_windings(delta_w: &mut [i32], kinds: &[BodyKind]) {
+    for (dw, kind) in delta_w.iter_mut().zip(kinds) {
+        if *kind == BodyKind::Surface {
+            *dw = dw.signum();
+        }
+    }
 }
 
 struct DisjointSet {
@@ -2858,13 +3067,14 @@ fn compute_patch_interior_sample_2d(
             let a023 = cross_2d(p0, p2, p3);
             let a013 = cross_2d(p0, p1, p3);
             let a123 = cross_2d(p1, p2, p3);
-            let tri = if a012 > 1e-11 && a023 > 1e-11 {
+            let cross_eps = 2.0 * pl.area_eps;
+            let tri = if a012 > cross_eps && a023 > cross_eps {
                 if a012 >= a023 {
                     Some((p0, p1, p2))
                 } else {
                     Some((p0, p2, p3))
                 }
-            } else if a013 > 1e-11 && a123 > 1e-11 {
+            } else if a013 > cross_eps && a123 > cross_eps {
                 if a013 >= a123 {
                     Some((p0, p1, p3))
                 } else {
@@ -2897,11 +3107,15 @@ fn compute_patch_interior_sample_2d(
         .map(|&v| pl.project_2d(verts[v as usize].rep))
         .collect();
     if holes_vids.is_empty() && n >= 5 {
+        // Take the incentre of the fattest ear (largest inradius), not the first one found: a
+        // sliver ear puts the sample within snapping distance of the patch boundary, where the
+        // input faces may disagree with the snapped patch about which side the sample is on.
+        let mut best: Option<(f64, Point2D)> = None;
         for i in 0..n {
             let a = outer_2d[(i + n - 1) % n];
             let b = outer_2d[i];
             let c = outer_2d[(i + 1) % n];
-            if cross_2d(a, b, c) <= 1e-11 {
+            if cross_2d(a, b, c) <= 2.0 * pl.area_eps {
                 continue;
             }
             let mut ear_ok = true;
@@ -2919,17 +3133,21 @@ fn compute_patch_interior_sample_2d(
                 let lb = (c.x - a.x).hypot(c.y - a.y);
                 let lc = (a.x - b.x).hypot(a.y - b.y);
                 let perim = la + lb + lc;
-                if perim > 1e-12 {
-                    return Point2D {
+                if perim <= 1e-12 {
+                    continue;
+                }
+                let inradius = cross_2d(a, b, c) / perim;
+                if best.map_or(true, |(r, _)| inradius > r) {
+                    let incentre = Point2D {
                         x: (la * a.x + lb * b.x + lc * c.x) / perim,
                         y: (la * a.y + lb * b.y + lc * c.y) / perim,
                     };
+                    best = Some((inradius, incentre));
                 }
-                return Point2D {
-                    x: (a.x + b.x + c.x) * (1.0 / 3.0),
-                    y: (a.y + b.y + c.y) * (1.0 / 3.0),
-                };
             }
+        }
+        if let Some((_, incentre)) = best {
+            return incentre;
         }
     }
     let holes_2d: Vec<Vec<Point2D>> = holes_vids
@@ -2977,10 +3195,11 @@ fn extract_plane_face_patches_3d(
     norm_faces: &[NormalizedInputFace],
     verts: &[Vert3D],
     edges: &[Edge3D],
-    body_count: usize,
+    kinds: &[BodyKind],
     winding_rule: WindingRule,
     out_patches: &mut Vec<FacePatch3D>,
 ) {
+    let body_count = kinds.len();
     if plane_edges.len() < 3 {
         return;
     }
@@ -3172,9 +3391,9 @@ fn extract_plane_face_patches_3d(
             }
             let pts_2d: Vec<Point2D> = sv.iter().map(|&vid| v_2d[to_lv(vid)]).collect();
             let area = signed_area_2d_pts(&pts_2d);
-            if area > 1e-11 {
+            if area > pl.area_eps {
                 outer_cycles.push((sv, se, area));
-            } else if area < -1e-11 {
+            } else if area < -pl.area_eps {
                 hole_cycles.push((sv, se, area.abs()));
             }
         }
@@ -3214,7 +3433,7 @@ fn extract_plane_face_patches_3d(
         let mut best_idx = None;
         let mut best_area = f64::INFINITY;
         for (o_idx, (_, _, o_area)) in outer_cycles.iter().enumerate() {
-            if *o_area <= h_area + 1e-11 {
+            if *o_area <= h_area + pl.area_eps {
                 continue;
             }
             if loops_winding_2d(test_pt, core::slice::from_ref(&outer_2d_loops[o_idx])) != 0
@@ -3239,21 +3458,28 @@ fn extract_plane_face_patches_3d(
             let h_pts: Vec<Point2D> = h_ring.iter().map(|&vid| v_2d[to_lv(vid)]).collect();
             net_area -= signed_area_2d_pts(&h_pts).abs();
         }
-        if net_area <= 1e-11 {
+        if net_area <= pl.area_eps {
             continue;
         }
 
         let sample_2d = compute_patch_interior_sample_2d(&ov, &hv, verts, pl);
 
         let mut delta_w = vec![0i32; body_count];
+        let mut surface_faces: Vec<(usize, i32)> = Vec::new();
+        let mut add_face = |nf_idx: usize| {
+            let nf = &norm_faces[nf_idx];
+            delta_w[nf.body_index] += nf.orient_sign;
+            if kinds[nf.body_index] == BodyKind::Surface {
+                surface_faces.push((nf_idx, nf.orient_sign));
+            }
+        };
         if on_plane_faces.len() == 1 && winding_rule.apply(1.0) {
-            let nf = &norm_faces[on_plane_faces[0]];
             let all_interior_or_ccw = oe.iter().all(|&(e_id, dir_sign)| {
                 let fw = &edges[e_id].face_windings;
                 fw.is_empty() || (fw.len() == 1 && fw[0].1 == dir_sign)
             });
             if all_interior_or_ccw {
-                delta_w[nf.body_index] = nf.orient_sign;
+                add_face(on_plane_faces[0]);
             } else {
                 let w2d = consolidated_face_winding_2d(
                     sample_2d,
@@ -3264,12 +3490,11 @@ fn extract_plane_face_patches_3d(
                     pl,
                 );
                 if w2d != 0 && winding_rule.apply(w2d as f64) {
-                    delta_w[nf.body_index] += nf.orient_sign;
+                    add_face(on_plane_faces[0]);
                 }
             }
         } else {
             for &nf_idx in on_plane_faces {
-                let nf = &norm_faces[nf_idx];
                 let w2d = consolidated_face_winding_2d(
                     sample_2d,
                     nf_idx,
@@ -3279,12 +3504,14 @@ fn extract_plane_face_patches_3d(
                     pl,
                 );
                 if w2d != 0 && winding_rule.apply(w2d as f64) {
-                    delta_w[nf.body_index] += nf.orient_sign;
+                    add_face(nf_idx);
                 }
             }
         }
+        reduce_surface_windings(&mut delta_w, kinds);
 
-        if delta_w.iter().any(|&dw| dw != 0) {
+        let alive = delta_w.iter().any(|&dw| dw != 0);
+        if alive || !surface_faces.is_empty() {
             out_patches.push(FacePatch3D {
                 plane_id: p_id,
                 merged_planes: vec![p_id],
@@ -3294,1053 +3521,20 @@ fn extract_plane_face_patches_3d(
                 sample_2d,
                 area_2d: net_area,
                 delta_w,
-                alive: true,
+                surface_faces,
+                alive,
             });
         }
     }
 }
 
-/// Core 3D Planar B-Rep Boolean and healing execution engine.
-pub fn execute_brep_3d<F>(
-    bodies: &[&Solid3D],
-    mut predicate: F,
-    options: KernelOptions,
-) -> BRepResult3D
-where
-    F: FnMut(&[f64]) -> bool,
-{
-    let body_count = bodies.len();
-    if body_count == 0 {
-        return BRepResult3D::default();
-    }
-
-    // Stage 0: Compute global 3D bounding box for coordinate centering & scale-aware tolerance
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut min_z = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut max_z = f64::NEG_INFINITY;
-    let mut any_pt = false;
-
-    for solid in bodies {
-        for face in &solid.faces {
-            for pt in &face.outer {
-                any_pt = true;
-                min_x = min_x.min(pt.x);
-                min_y = min_y.min(pt.y);
-                min_z = min_z.min(pt.z);
-                max_x = max_x.max(pt.x);
-                max_y = max_y.max(pt.y);
-                max_z = max_z.max(pt.z);
-            }
-        }
-    }
-
-    if !any_pt {
-        return BRepResult3D::default();
-    }
-
-    let center = Point3D::new(
-        0.5 * (min_x + max_x),
-        0.5 * (min_y + max_y),
-        0.5 * (min_z + max_z),
-    );
-    let dx = max_x - min_x;
-    let dy = max_y - min_y;
-    let dz = max_z - min_z;
-    let diagonal = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
-    let r0 = options
-        .snap_tolerance
-        .unwrap_or(1e-8 * diagonal)
-        .max(1e-9 * diagonal);
-    let plane_dist_tol = r0;
-    let plane_cos_tol = 1.0 - 1e-9;
-
-    // Cluster input faces into Canonical Carrier Planes
-    let mut planes: Vec<CanonicalPlane> = Vec::new();
-    let mut plane_buckets: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
-    let use_plane_grid = plane_dist_tol <= 1e-4 * diagonal;
-    let mut norm_faces: Vec<NormalizedInputFace> = Vec::new();
-
-    for (b_idx, solid) in bodies.iter().enumerate() {
-        for face in &solid.faces {
-            if face.outer.len() < 3 {
-                continue;
-            }
-            let mut shifted_outer: Vec<Point3D> =
-                face.outer.iter().map(|p| p.sub(center)).collect();
-            let raw_normal = match compute_newell_normal(&shifted_outer) {
-                Some(n) => n,
-                None => continue,
-            };
-
-            let mut f_min = Point3D::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-            let mut f_max = Point3D::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            let mut avg = Point3D::default();
-            for &p in &shifted_outer {
-                avg = avg.add(p);
-                f_min.x = f_min.x.min(p.x);
-                f_min.y = f_min.y.min(p.y);
-                f_min.z = f_min.z.min(p.z);
-                f_max.x = f_max.x.max(p.x);
-                f_max.y = f_max.y.max(p.y);
-                f_max.z = f_max.z.max(p.z);
-            }
-            avg = avg.scale(1.0 / (shifted_outer.len() as f64));
-            let raw_d = raw_normal.dot(avg);
-            let (can_n, can_d, orient_sign) = canonicalize_plane(raw_normal, raw_d);
-
-            let mut found_plane = None;
-            if use_plane_grid {
-                let bx0 = (((can_n.x + 1.0) * 7.5 - 1e-3).floor() as isize).clamp(0, 15) as usize;
-                let bx1 = (((can_n.x + 1.0) * 7.5 + 1e-3).ceil() as isize).clamp(0, 15) as usize;
-                let by0 = (((can_n.y + 1.0) * 7.5 - 1e-3).floor() as isize).clamp(0, 15) as usize;
-                let by1 = (((can_n.y + 1.0) * 7.5 + 1e-3).ceil() as isize).clamp(0, 15) as usize;
-                'search_bucket: for bx in bx0..=bx1 {
-                    for by in by0..=by1 {
-                        for &p_idx in &plane_buckets[(bx << 4) | by] {
-                            let pl = &mut planes[p_idx];
-                            if (pl.d - can_d).abs() <= plane_dist_tol
-                                && pl.normal.dot(can_n) >= plane_cos_tol
-                            {
-                                pl.min_pt.x = pl.min_pt.x.min(f_min.x);
-                                pl.min_pt.y = pl.min_pt.y.min(f_min.y);
-                                pl.min_pt.z = pl.min_pt.z.min(f_min.z);
-                                pl.max_pt.x = pl.max_pt.x.max(f_max.x);
-                                pl.max_pt.y = pl.max_pt.y.max(f_max.y);
-                                pl.max_pt.z = pl.max_pt.z.max(f_max.z);
-                                found_plane = Some(p_idx);
-                                break 'search_bucket;
-                            }
-                        }
-                    }
-                }
-            } else {
-                for (p_idx, pl) in planes.iter_mut().enumerate() {
-                    if (pl.d - can_d).abs() <= plane_dist_tol
-                        && pl.normal.dot(can_n) >= plane_cos_tol
-                    {
-                        pl.min_pt.x = pl.min_pt.x.min(f_min.x);
-                        pl.min_pt.y = pl.min_pt.y.min(f_min.y);
-                        pl.min_pt.z = pl.min_pt.z.min(f_min.z);
-                        pl.max_pt.x = pl.max_pt.x.max(f_max.x);
-                        pl.max_pt.y = pl.max_pt.y.max(f_max.y);
-                        pl.max_pt.z = pl.max_pt.z.max(f_max.z);
-                        found_plane = Some(p_idx);
-                        break;
-                    }
-                }
-            }
-
-            let plane_id = match found_plane {
-                Some(idx) => idx,
-                None => {
-                    let (u_axis, v_axis) = build_plane_frame(can_n);
-                    let origin = can_n.scale(can_d);
-                    let idx = planes.len();
-                    planes.push(CanonicalPlane {
-                        origin,
-                        u_axis,
-                        v_axis,
-                        normal: can_n,
-                        d: can_d,
-                        min_pt: f_min,
-                        max_pt: f_max,
-                    });
-                    if use_plane_grid {
-                        let bx = (((can_n.x + 1.0) * 7.5).floor() as isize).clamp(0, 15) as usize;
-                        let by = (((can_n.y + 1.0) * 7.5).floor() as isize).clamp(0, 15) as usize;
-                        plane_buckets[(bx << 4) | by].push(idx);
-                    }
-                    idx
-                }
-            };
-
-            let pl = &planes[plane_id];
-            let mut outer_2d: Vec<Point2D> =
-                shifted_outer.iter().map(|&p| pl.project_2d(p)).collect();
-            let raw_area = signed_area_2d_pts(&outer_2d);
-            if raw_area < 0.0 {
-                outer_2d.reverse();
-                shifted_outer.reverse();
-            }
-            let area_2d = raw_area.abs();
-
-            let mut holes_2d: Vec<Vec<Point2D>> = Vec::with_capacity(face.holes.len());
-            let mut holes_3d_loops: Vec<Vec<Point3D>> = Vec::with_capacity(face.holes.len());
-            for hole in &face.holes {
-                if hole.len() < 3 {
-                    continue;
-                }
-                let mut shifted_h: Vec<Point3D> = hole.iter().map(|p| p.sub(center)).collect();
-                let mut h_2d: Vec<Point2D> =
-                    shifted_h.iter().map(|&p| pl.project_2d(p)).collect();
-                if signed_area_2d_pts(&h_2d) > 0.0 {
-                    h_2d.reverse();
-                    shifted_h.reverse();
-                }
-                holes_2d.push(h_2d);
-                holes_3d_loops.push(shifted_h);
-            }
-
-            let mut loops_2d = Vec::with_capacity(1 + holes_2d.len());
-            loops_2d.push(outer_2d);
-            loops_2d.extend(holes_2d);
-
-            let mut loops_3d = Vec::with_capacity(1 + holes_3d_loops.len());
-            loops_3d.push(shifted_outer);
-            loops_3d.extend(holes_3d_loops);
-
-            norm_faces.push(NormalizedInputFace {
-                body_index: b_idx,
-                plane_id,
-                orient_sign,
-                area_2d,
-                loops_2d,
-                loops_3d,
-                min_pt: f_min,
-                max_pt: f_max,
-            });
-        }
-    }
-
-    let mut faces_on_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
-    let mut faces_by_body: Vec<Vec<usize>> = vec![Vec::new(); body_count];
-    let mut body_min = vec![
-        Point3D::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        body_count
-    ];
-    let mut body_max = vec![
-        Point3D::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        body_count
-    ];
-    for (f_idx, nf) in norm_faces.iter().enumerate() {
-        faces_on_plane[nf.plane_id].push(f_idx);
-        let b = nf.body_index;
-        faces_by_body[b].push(f_idx);
-        body_min[b].x = body_min[b].x.min(nf.min_pt.x);
-        body_min[b].y = body_min[b].y.min(nf.min_pt.y);
-        body_min[b].z = body_min[b].z.min(nf.min_pt.z);
-        body_max[b].x = body_max[b].x.max(nf.max_pt.x);
-        body_max[b].y = body_max[b].y.max(nf.max_pt.y);
-        body_max[b].z = body_max[b].z.max(nf.max_pt.z);
-    }
-
-    let r_init = 0.5 * r0;
-    let r_max = 2.0 * r0;
-
-    // Stage 1: Unconstrained 3D Locus Injection (`verts`, `edges`)
-    let mut verts: Vec<Vert3D> = Vec::new();
-    let mut edges: Vec<Edge3D> = Vec::new();
-    let mut vert_adj: Vec<Vec<usize>> = Vec::new();
-    let mut nf_outer_vids: Vec<Vec<u32>> = vec![Vec::new(); norm_faces.len()];
-    let mut nf_all_vids: Vec<Vec<u32>> = vec![Vec::new(); norm_faces.len()];
-
-    // 1a. Inject all input face boundary loops into the global 3D complex
-    let x_span_inv = if dx > 1e-9 { 15.0 / dx } else { 0.0 };
-    let y_span_inv = if dy > 1e-9 { 15.0 / dy } else { 0.0 };
-    let x_low = min_x - center.x;
-    let y_low = min_y - center.y;
-    let mut vert_xy_buckets: [Vec<u32>; 256] = std::array::from_fn(|_| Vec::new());
-
-    for (nf_idx, nf) in norm_faces.iter().enumerate() {
-        let p_tag = [nf.plane_id];
-        let fw_tag = [(nf_idx, 1i32)];
-        for (loop_idx, ring_3d) in nf.loops_3d.iter().enumerate() {
-            let n = ring_3d.len();
-            if n < 3 {
-                continue;
-            }
-            let mut ring_vids: Vec<u32> = Vec::with_capacity(n);
-            for &pt in ring_3d {
-                let vid = if r0 <= 1e-4 * diagonal && dx > 1e-9 && dy > 1e-9 {
-                    let bx_min = (((pt.x - r0 - x_low) * x_span_inv).floor() as isize).clamp(0, 15) as usize;
-                    let bx_max = (((pt.x + r0 - x_low) * x_span_inv).ceil() as isize).clamp(0, 15) as usize;
-                    let by_min = (((pt.y - r0 - y_low) * y_span_inv).floor() as isize).clamp(0, 15) as usize;
-                    let by_max = (((pt.y + r0 - y_low) * y_span_inv).ceil() as isize).clamp(0, 15) as usize;
-                    let mut best_v = None;
-                    let mut best_d_sq = r0 * r0;
-                    for bx in bx_min..=bx_max {
-                        for by in by_min..=by_max {
-                            for &cand_id in &vert_xy_buckets[(bx << 4) | by] {
-                                let v_cand = &verts[cand_id as usize];
-                                if !v_cand.alive {
-                                    continue;
-                                }
-                                let d_sq = v_cand.pos.sub(pt).norm_sq();
-                                if d_sq <= best_d_sq {
-                                    best_d_sq = d_sq;
-                                    best_v = Some(cand_id);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(found_id) = best_v {
-                        let root = resolve_vert_3d(&mut verts, found_id);
-                        if merge_plane_tags(&mut verts[root as usize].planes, &p_tag) {
-                            verts[root as usize].dirty_proj = true;
-                        }
-                        root
-                    } else {
-                        let id = verts.len() as u32;
-                        let mut planes_v = Vec::with_capacity(4);
-                        merge_plane_tags(&mut planes_v, &p_tag);
-                        verts.push(Vert3D {
-                            pos: pt,
-                            rep: pt,
-                            radius: r_init,
-                            weight: 1,
-                            parent: id,
-                            planes: planes_v,
-                            dirty_proj: true,
-                            alive: true,
-                        });
-                        let bx_cur = (((pt.x - x_low) * x_span_inv).floor() as isize).clamp(0, 15) as usize;
-                        let by_cur = (((pt.y - y_low) * y_span_inv).floor() as isize).clamp(0, 15) as usize;
-                        vert_xy_buckets[(bx_cur << 4) | by_cur].push(id);
-                        id
-                    }
-                } else {
-                    find_or_create_vert_3d(&mut verts, pt, r0, r_init, &p_tag)
-                };
-                if vert_adj.len() < verts.len() {
-                    vert_adj.resize_with(verts.len(), Vec::new);
-                }
-                ring_vids.push(vid);
-            }
-            for i in 0..n {
-                let u = resolve_vert_3d(&mut verts, ring_vids[i]);
-                let v = resolve_vert_3d(&mut verts, ring_vids[(i + 1) % n]);
-                ring_vids[i] = u;
-                if u == v {
-                    continue;
-                }
-                let (a, b, sign) = if u < v { (u, v, 1) } else { (v, u, -1) };
-                let mut found_e = false;
-                for &e_id in &vert_adj[a as usize] {
-                    let e = &mut edges[e_id];
-                    if e.alive && e.v0 == a && e.v1 == b {
-                        merge_plane_tags(&mut e.planes, &p_tag);
-                        merge_face_windings(&mut e.face_windings, &fw_tag, sign);
-                        found_e = true;
-                        break;
-                    }
-                }
-                if !found_e {
-                    let e_id = edges.len();
-                    let mut planes_vec = Vec::with_capacity(4);
-                    merge_plane_tags(&mut planes_vec, &p_tag);
-                    let mut fw = Vec::with_capacity(2);
-                    merge_face_windings(&mut fw, &fw_tag, sign);
-                    edges.push(Edge3D {
-                        v0: a,
-                        v1: b,
-                        planes: planes_vec,
-                        face_windings: fw,
-                        alive: true,
-                    });
-                    vert_adj[a as usize].push(e_id);
-                }
-            }
-            if loop_idx == 0 {
-                nf_outer_vids[nf_idx] = ring_vids.clone();
-            }
-            nf_all_vids[nf_idx].extend_from_slice(&ring_vids);
-        }
-    }
-
-    let num_stage1a_verts = verts.len();
-    let num_stage1a_edges = edges.len();
-    let all_bodies_closed = edges[..num_stage1a_edges].iter().all(|e| {
-        if !e.alive {
-            return true;
-        }
-        if e.face_windings.len() != 2 {
-            return false;
-        }
-        let (f0, s0) = e.face_windings[0];
-        let (f1, s1) = e.face_windings[1];
-        norm_faces[f0].body_index == norm_faces[f1].body_index
-            && s0 * norm_faces[f0].orient_sign + s1 * norm_faces[f1].orient_sign == 0
-    });
-    let mut plane_active_1b: Vec<bool> = vec![false; planes.len()];
-
-    // 1b. Inject all 1D polygon-plane intersection chords where faces on `π_b ≠ π_c` cross `π_c`
-    let skip_closed_same_body = all_bodies_closed && r0 <= 1e-4 * diagonal && body_count >= 2;
-    let z_low = min_z - center.z;
-    let vox_x_inv = if dx > 1e-9 { 31.0 / dx } else { 0.0 };
-    let vox_y_inv = if dy > 1e-9 { 31.0 / dy } else { 0.0 };
-    let vox_z_inv = if dz > 1e-9 { 31.0 / dz } else { 0.0 };
-    let vox_pad = 4.0 * r_max + plane_dist_tol;
-
-    let mut body_vox: Vec<[u32; 1024]> = vec![[0u32; 1024]; body_count];
-    if body_count >= 2 && r0 <= 1e-4 * diagonal {
-        for nf in &norm_faces {
-            let b = nf.body_index;
-            let vx0 = (((nf.min_pt.x - vox_pad - x_low) * vox_x_inv).floor() as isize).clamp(0, 31) as usize;
-            let vx1 = (((nf.max_pt.x + vox_pad - x_low) * vox_x_inv).floor() as isize).clamp(0, 31) as usize;
-            let vy0 = (((nf.min_pt.y - vox_pad - y_low) * vox_y_inv).floor() as isize).clamp(0, 31) as usize;
-            let vy1 = (((nf.max_pt.y + vox_pad - y_low) * vox_y_inv).floor() as isize).clamp(0, 31) as usize;
-            let vz0 = (((nf.min_pt.z - vox_pad - z_low) * vox_z_inv).floor() as isize).clamp(0, 31) as u32;
-            let vz1 = (((nf.max_pt.z + vox_pad - z_low) * vox_z_inv).floor() as isize).clamp(0, 31) as u32;
-            let width = vz1 - vz0 + 1;
-            let z_mask = if width >= 32 {
-                u32::MAX
-            } else {
-                ((1u32 << width) - 1) << vz0
-            };
-            let vox = &mut body_vox[b];
-            for vx in vx0..=vx1 {
-                let row = vx << 5;
-                for vy in vy0..=vy1 {
-                    vox[row | vy] |= z_mask;
-                }
-            }
-        }
-    }
-
-    let y64_inv = if dy > 1e-9 { 63.0 / dy } else { 0.0 };
-    let z64_inv = if dz > 1e-9 { 63.0 / dz } else { 0.0 };
-    let range_mask_64 = |lo: f64, hi: f64, base: f64, inv: f64| -> u64 {
-        if inv == 0.0 {
-            return u64::MAX;
-        }
-        let b0 = (((lo - base) * inv).floor() as isize).clamp(0, 63) as u32;
-        let b1 = (((hi - base) * inv).floor() as isize).clamp(0, 63) as u32;
-        let width = b1 - b0 + 1;
-        if width >= 64 {
-            u64::MAX
-        } else {
-            ((1u64 << width) - 1) << b0
-        }
-    };
-
-    let mut face_near_other_vox: Vec<bool> = vec![true; norm_faces.len()];
-    if body_count >= 2 && r0 <= 1e-4 * diagonal {
-        let mut vox_cands: Vec<(f64, u64, u64, usize)> = Vec::new();
-        for (nf_idx, nf) in norm_faces.iter().enumerate() {
-            let b0 = nf.body_index;
-            let vx0 = (((nf.min_pt.x - x_low) * vox_x_inv).floor() as isize).clamp(0, 31) as usize;
-            let vx1 = (((nf.max_pt.x - x_low) * vox_x_inv).floor() as isize).clamp(0, 31) as usize;
-            let vy0 = (((nf.min_pt.y - y_low) * vox_y_inv).floor() as isize).clamp(0, 31) as usize;
-            let vy1 = (((nf.max_pt.y - y_low) * vox_y_inv).floor() as isize).clamp(0, 31) as usize;
-            let vz0 = (((nf.min_pt.z - z_low) * vox_z_inv).floor() as isize).clamp(0, 31) as u32;
-            let vz1 = (((nf.max_pt.z - z_low) * vox_z_inv).floor() as isize).clamp(0, 31) as u32;
-            let width = vz1 - vz0 + 1;
-            let z_mask = if width >= 32 {
-                u32::MAX
-            } else {
-                ((1u32 << width) - 1) << vz0
-            };
-            let mut near_any = false;
-            'body_loop: for b in 0..body_count {
-                if b == b0
-                    || !aabb_overlap_3d(nf.min_pt, nf.max_pt, body_min[b], body_max[b], vox_pad)
-                {
-                    continue;
-                }
-                let vox = &body_vox[b];
-                for vx in vx0..=vx1 {
-                    let row = vx << 5;
-                    for vy in vy0..=vy1 {
-                        if (vox[row | vy] & z_mask) != 0 {
-                            near_any = true;
-                            break 'body_loop;
-                        }
-                    }
-                }
-            }
-            face_near_other_vox[nf_idx] = false;
-            if near_any {
-                let my = range_mask_64(nf.min_pt.y - vox_pad, nf.max_pt.y + vox_pad, y_low, y64_inv);
-                let mz = range_mask_64(nf.min_pt.z - vox_pad, nf.max_pt.z + vox_pad, z_low, z64_inv);
-                vox_cands.push((nf.min_pt.x, my, mz, nf_idx));
-            }
-        }
-        // Refine voxel candidates with exact padded AABB overlap between different bodies
-        vox_cands.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
-        for i in 0..vox_cands.len() {
-            let (_, my_i, mz_i, fi) = vox_cands[i];
-            let nf_i = &norm_faces[fi];
-            let max_x_i = nf_i.max_pt.x + vox_pad;
-            for j in (i + 1)..vox_cands.len() {
-                let (min_x_j, my_j, mz_j, fj) = vox_cands[j];
-                if min_x_j > max_x_i {
-                    break;
-                }
-                if (my_i & my_j) == 0 || (mz_i & mz_j) == 0 {
-                    continue;
-                }
-                let nf_j = &norm_faces[fj];
-                if nf_i.body_index != nf_j.body_index
-                    && aabb_overlap_3d(nf_i.min_pt, nf_i.max_pt, nf_j.min_pt, nf_j.max_pt, vox_pad)
-                {
-                    face_near_other_vox[fi] = true;
-                    face_near_other_vox[fj] = true;
-                }
-            }
-        }
-    }
-
-    let all_planes_single_body = skip_closed_same_body
-        && faces_on_plane.iter().all(|op| {
-            op.len() <= 1
-                || op
-                    .iter()
-                    .all(|&fi| norm_faces[fi].body_index == norm_faces[op[0]].body_index)
-        });
-
-    let mut faces_by_min_x: Vec<(f64, u64, u64, usize)> =
-        Vec::with_capacity(norm_faces.len());
-    for (idx, nf) in norm_faces.iter().enumerate() {
-        if all_planes_single_body && !face_near_other_vox[idx] {
-            continue;
-        }
-        let my = range_mask_64(nf.min_pt.y, nf.max_pt.y, y_low, y64_inv);
-        let mz = range_mask_64(nf.min_pt.z, nf.max_pt.z, z_low, z64_inv);
-        faces_by_min_x.push((nf.min_pt.x, my, mz, idx));
-    }
-    faces_by_min_x
-        .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
-
-    let mut on_plane_vids_buf: Vec<u32> = Vec::with_capacity(8);
-    for (p_id, pl) in planes.iter().enumerate() {
-        let on_plane_faces = &faces_on_plane[p_id];
-        if on_plane_faces.is_empty() {
-            continue;
-        }
-        let single_body_on_plane = if skip_closed_same_body {
-            let b0 = norm_faces[on_plane_faces[0]].body_index;
-            if on_plane_faces.iter().all(|&fi| norm_faces[fi].body_index == b0) {
-                Some(b0)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if single_body_on_plane.is_some()
-            && !on_plane_faces.iter().any(|&fi| face_near_other_vox[fi])
-        {
-            continue;
-        }
-        let pl_mask_y = range_mask_64(
-            pl.min_pt.y - plane_dist_tol,
-            pl.max_pt.y + plane_dist_tol,
-            y_low,
-            y64_inv,
-        );
-        let pl_mask_z = range_mask_64(
-            pl.min_pt.z - plane_dist_tol,
-            pl.max_pt.z + plane_dist_tol,
-            z_low,
-            z64_inv,
-        );
-        let max_px = pl.max_pt.x + plane_dist_tol;
-        for &(other_min_x, nf_mask_y, nf_mask_z, other_idx) in &faces_by_min_x {
-            if other_min_x > max_px {
-                break;
-            }
-            if (pl_mask_y & nf_mask_y) == 0 || (pl_mask_z & nf_mask_z) == 0 {
-                continue;
-            }
-            let other_nf = &norm_faces[other_idx];
-            if other_nf.plane_id == p_id {
-                continue;
-            }
-            if single_body_on_plane == Some(other_nf.body_index) {
-                continue;
-            }
-            if !aabb_overlap_3d(
-                pl.min_pt,
-                pl.max_pt,
-                other_nf.min_pt,
-                other_nf.max_pt,
-                plane_dist_tol,
-            ) {
-                continue;
-            }
-            if !plane_straddles_aabb(
-                pl.normal,
-                pl.d,
-                other_nf.min_pt,
-                other_nf.max_pt,
-                plane_dist_tol,
-            ) {
-                continue;
-            }
-            let other_pl = &planes[other_nf.plane_id];
-            if !plane_straddles_aabb(
-                other_pl.normal,
-                other_pl.d,
-                pl.min_pt,
-                pl.max_pt,
-                plane_dist_tol,
-            ) {
-                continue;
-            }
-
-            // Fast Stage 1a vertex-sharing check for simple triangle/quad faces:
-            // Two simple triangles/quads on distinct planes `pl != other_pl` that share a Stage 1a
-            // edge (`shared_vids >= 2`) already have their unique line of intersection `pl ∩ other_pl`
-            // injected as that shared Stage 1a edge.
-            if r0 <= 1e-4 * diagonal && on_plane_faces.len() == 1 {
-                let tf_idx = on_plane_faces[0];
-                let tf = &norm_faces[tf_idx];
-                if tf.loops_3d.len() == 1
-                    && tf.loops_3d[0].len() <= 4
-                    && other_nf.loops_3d.len() == 1
-                    && other_nf.loops_3d[0].len() <= 4
-                {
-                    let tf_vids = &nf_all_vids[tf_idx];
-                    let other_vids = &nf_all_vids[other_idx];
-                    let mut shared_vids = 0usize;
-                    for &uv in other_vids {
-                        if tf_vids.contains(&uv) {
-                            shared_vids += 1;
-                        }
-                    }
-                    if shared_vids >= 2 {
-                        continue;
-                    }
-                }
-            }
-
-            // Fast polygon-vs-plane check using `other_nf`'s actual vertices on `other_pl`:
-            // Skip adjacent mesh faces that do not straddle `pl` beyond `r0` and only touch `pl`
-            // at <= 1 vertex or along an already-shared Stage 1a mesh edge.
-            let mut pos_count = 0usize;
-            let mut neg_count = 0usize;
-            on_plane_vids_buf.clear();
-            let mut v_cursor = 0usize;
-            for ring_3d in &other_nf.loops_3d {
-                for &pt in ring_3d {
-                    let vid = nf_all_vids[other_idx][v_cursor];
-                    v_cursor += 1;
-                    let h = pl.normal.dot(pt) - pl.d;
-                    if h > r0 {
-                        pos_count += 1;
-                    } else if h < -r0 {
-                        neg_count += 1;
-                    } else if !on_plane_vids_buf.contains(&vid) {
-                        on_plane_vids_buf.push(vid);
-                    }
-                }
-            }
-            let strictly_straddles = pos_count > 0 && neg_count > 0;
-            if !strictly_straddles {
-                if on_plane_vids_buf.len() <= 1 {
-                    continue;
-                }
-                if on_plane_vids_buf.len() == 2 && r0 <= 1e-4 * diagonal {
-                    let va = on_plane_vids_buf[0].min(on_plane_vids_buf[1]);
-                    let vb = on_plane_vids_buf[0].max(on_plane_vids_buf[1]);
-                    if (va as usize) < vert_adj.len() {
-                        let already_shared_edge = vert_adj[va as usize].iter().any(|&e_id| {
-                            let e = &edges[e_id];
-                            e.alive && e.v0 == va && e.v1 == vb && e.planes.contains(&p_id)
-                        });
-                        if already_shared_edge {
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            // Also verify at least one target face on `p_id` overlaps `other_nf`'s AABB
-            // and has vertices straddling or touching `other_pl` within `near_tol`
-            let near_tol = r0.max(1e-7);
-            let any_target_active = on_plane_faces.iter().any(|&tf_idx| {
-                let tf = &norm_faces[tf_idx];
-                if !aabb_overlap_3d(
-                    tf.min_pt,
-                    tf.max_pt,
-                    other_nf.min_pt,
-                    other_nf.max_pt,
-                    r0,
-                ) {
-                    return false;
-                }
-                let mut has_pos = false;
-                let mut has_neg = false;
-                for ring_3d in &tf.loops_3d {
-                    for &pt in ring_3d {
-                        let h = other_pl.normal.dot(pt) - other_pl.d;
-                        if h >= -near_tol {
-                            has_pos = true;
-                        }
-                        if h <= near_tol {
-                            has_neg = true;
-                        }
-                        if has_pos && has_neg {
-                            return true;
-                        }
-                    }
-                }
-                false
-            });
-            if !any_target_active {
-                continue;
-            }
-
-            if inject_face_plane_chords_3d(
-                other_nf,
-                other_pl,
-                pl,
-                p_id,
-                on_plane_faces,
-                &norm_faces,
-                r0,
-                r_init,
-                options.winding_rule,
-                &mut verts,
-                &mut edges,
-                &mut vert_xy_buckets,
-                &mut vert_adj,
-                x_low,
-                y_low,
-                x_span_inv,
-                y_span_inv,
-            ) {
-                plane_active_1b[p_id] = true;
-                plane_active_1b[other_nf.plane_id] = true;
-            }
-        }
-    }
-
-    // Active-zone localization for Stage 2 (`consolidate_3d_complex`):
-    // Prevent healing on sections of the input that are clean 2-manifold and uninvolved in the op.
-    let mut vert_active: Vec<bool> = if r0 > 1e-4 * diagonal || body_count < 2 {
-        vec![true; verts.len()]
-    } else {
-        let mut active = vec![false; verts.len()];
-        for v_idx in num_stage1a_verts..verts.len() {
-            active[v_idx] = true;
-        }
-        for (p_id, on_plane) in faces_on_plane.iter().enumerate() {
-            let multi_body_or_unclosed = on_plane.len() > 1
-                && (!all_bodies_closed
-                    || on_plane
-                        .iter()
-                        .any(|&fi| norm_faces[fi].body_index != norm_faces[on_plane[0]].body_index));
-            if plane_active_1b[p_id] || multi_body_or_unclosed {
-                for &nf_idx in on_plane {
-                    for &vid in &nf_all_vids[nf_idx] {
-                        let r = resolve_vert_3d(&mut verts, vid) as usize;
-                        active[r] = true;
-                    }
-                }
-            }
-        }
-        for (nf_idx, &near_other) in face_near_other_vox.iter().enumerate() {
-            if near_other {
-                for &vid in &nf_all_vids[nf_idx] {
-                    let r = resolve_vert_3d(&mut verts, vid) as usize;
-                    active[r] = true;
-                }
-            }
-        }
-        let min_clean_len_sq = 4.0 * r_max * r_max;
-        for (e_idx, e) in edges.iter().enumerate() {
-            if !e.alive {
-                continue;
-            }
-            let u = e.v0 as usize;
-            let v = e.v1 as usize;
-            if e_idx >= num_stage1a_edges {
-                active[u] = true;
-                active[v] = true;
-                continue;
-            }
-            let is_clean_2manifold = if e.face_windings.len() == 2 {
-                let (f0, s0) = e.face_windings[0];
-                let (f1, s1) = e.face_windings[1];
-                norm_faces[f0].body_index == norm_faces[f1].body_index
-                    && s0 * norm_faces[f0].orient_sign + s1 * norm_faces[f1].orient_sign == 0
-                    && verts[u].pos.sub(verts[v].pos).norm_sq() > min_clean_len_sq
-            } else {
-                false
-            };
-            if !is_clean_2manifold {
-                active[u] = true;
-                active[v] = true;
-            }
-        }
-        // Expand active set by 1 hop along Stage 1a edges
-        let seed_active = active.clone();
-        for e in &edges[..num_stage1a_edges] {
-            if !e.alive {
-                continue;
-            }
-            let u = e.v0 as usize;
-            let v = e.v1 as usize;
-            if seed_active[u] || seed_active[v] {
-                active[u] = true;
-                active[v] = true;
-            }
-        }
-        for (v_idx, &is_act) in active.iter().enumerate() {
-            if !is_act {
-                verts[v_idx].dirty_proj = false;
-            }
-        }
-        active
-    };
-
-    // Stage 2: Coupled 3D 0-Stratum & 1-Stratum Fixpoint Consolidation
-    consolidate_3d_complex(
-        &mut verts,
-        &mut edges,
-        &planes,
-        r0,
-        r_init,
-        r_max,
-        &mut vert_active,
-        &mut vert_xy_buckets,
-        &mut vert_adj,
-        x_low,
-        y_low,
-        x_span_inv,
-        y_span_inv,
-    );
-
-    // Resolve Stage 1a outer vertex IDs after Stage 2 consolidation
-    for ring in &mut nf_outer_vids {
-        for vid in ring.iter_mut() {
-            *vid = resolve_vert_3d(&mut verts, *vid);
-        }
-    }
-
-    // Stage 3a: Planar 2D Face Patch Extraction (`∂₂`) on each canonical carrier plane
-    let mut edges_by_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
-    for (e_id, e) in edges.iter().enumerate() {
-        if !e.alive || e.v0 == e.v1 {
-            continue;
-        }
-        for &p_id in &e.planes {
-            edges_by_plane[p_id].push(e_id);
-        }
-    }
-
-    let mut patches: Vec<FacePatch3D> = Vec::new();
-    let mut fast_dir_edges: Vec<(usize, i32)> = Vec::with_capacity(8);
-    for (p_id, pl) in planes.iter().enumerate() {
-        let on_plane = &faces_on_plane[p_id];
-        let plane_edges = &edges_by_plane[p_id];
-        if on_plane.is_empty() || plane_edges.len() < 3 {
-            continue;
-        }
-
-        // Passive Plane Fast Path:
-        // If `p_id` has 1 simple face (or multiple simple faces of a single closed body on an
-        // uninvolved plane `!plane_active_1b[p_id]`) and all boundary vertices and edges are unsplit
-        // by Stage 1b / Stage 2, emit each `FacePatch3D` directly without 2D arrangement extraction.
-        let can_try_passive = if on_plane.len() == 1 {
-            let nf_idx = on_plane[0];
-            let nf = &norm_faces[nf_idx];
-            let k = nf_outer_vids[nf_idx].len();
-            nf.loops_3d.len() == 1 && (k == 3 || k == 4) && plane_edges.len() == k && nf.area_2d > 1e-11
-        } else {
-            all_bodies_closed
-                && !plane_active_1b[p_id]
-                && r0 <= 1e-4 * diagonal
-                && on_plane.iter().all(|&fi| {
-                    let nf = &norm_faces[fi];
-                    let k = nf_outer_vids[fi].len();
-                    nf.body_index == norm_faces[on_plane[0]].body_index
-                        && nf.loops_3d.len() == 1
-                        && (k == 3 || k == 4)
-                        && nf.area_2d > 1e-11
-                })
-                && {
-                    let expected_he: usize = on_plane.iter().map(|&fi| nf_outer_vids[fi].len()).sum();
-                    let mut actual_he = 0usize;
-                    let mut all_from_plane = true;
-                    for &e_id in plane_edges {
-                        let c = edges[e_id]
-                            .face_windings
-                            .iter()
-                            .filter(|&&(fi, _)| norm_faces[fi].plane_id == p_id)
-                            .count();
-                        if c == 0 {
-                            all_from_plane = false;
-                            break;
-                        }
-                        actual_he += c;
-                    }
-                    all_from_plane && actual_he == expected_he
-                }
-        };
-
-        if can_try_passive && options.winding_rule.apply(1.0) {
-            let start_patches_len = patches.len();
-            let mut all_faces_ok = true;
-            for &nf_idx in on_plane {
-                let nf = &norm_faces[nf_idx];
-                if nf.orient_sign == 0 {
-                    all_faces_ok = false;
-                    break;
-                }
-                let orig_vids = &nf_outer_vids[nf_idx];
-                let k = orig_vids.len();
-                let mut distinct_alive = true;
-                for i in 0..k {
-                    let vi = orig_vids[i] as usize;
-                    if !verts[vi].alive {
-                        distinct_alive = false;
-                        break;
-                    }
-                    for j in (i + 1)..k {
-                        if orig_vids[i] == orig_vids[j] {
-                            distinct_alive = false;
-                            break;
-                        }
-                    }
-                    if !distinct_alive {
-                        break;
-                    }
-                }
-                if !distinct_alive {
-                    all_faces_ok = false;
-                    break;
-                }
-
-                fast_dir_edges.clear();
-                for i in 0..k {
-                    let u = orig_vids[i];
-                    let v = orig_vids[(i + 1) % k];
-                    let (a, b, sign) = if u < v { (u, v, 1) } else { (v, u, -1) };
-                    let mut matched_eid = None;
-                    for &e_id in plane_edges {
-                        let e = &edges[e_id];
-                        if e.v0 == a && e.v1 == b && e.face_windings.contains(&(nf_idx, sign)) {
-                            matched_eid = Some(e_id);
-                            break;
-                        }
-                    }
-                    if let Some(e_id) = matched_eid {
-                        fast_dir_edges.push((e_id, sign));
-                    } else {
-                        all_faces_ok = false;
-                        break;
-                    }
-                }
-                if !all_faces_ok {
-                    break;
-                }
-
-                if k == 3 {
-                    let p0 = pl.project_2d(verts[orig_vids[0] as usize].rep);
-                    let p1 = pl.project_2d(verts[orig_vids[1] as usize].rep);
-                    let p2 = pl.project_2d(verts[orig_vids[2] as usize].rep);
-                    let area = 0.5 * cross_2d(p0, p1, p2);
-                    if area > 1e-11 {
-                        let sample_2d = Point2D {
-                            x: (p0.x + p1.x + p2.x) * (1.0 / 3.0),
-                            y: (p0.y + p1.y + p2.y) * (1.0 / 3.0),
-                        };
-                        let mut delta_w = vec![0i32; body_count];
-                        delta_w[nf.body_index] = nf.orient_sign;
-                        patches.push(FacePatch3D {
-                            plane_id: p_id,
-                            merged_planes: vec![p_id],
-                            directed_edges: fast_dir_edges.clone(),
-                            outer_vids: orig_vids.clone(),
-                            holes_vids: Vec::new(),
-                            sample_2d,
-                            area_2d: area,
-                            delta_w,
-                            alive: true,
-                        });
-                    } else {
-                        all_faces_ok = false;
-                        break;
-                    }
-                } else {
-                    let p0 = pl.project_2d(verts[orig_vids[0] as usize].rep);
-                    let p1 = pl.project_2d(verts[orig_vids[1] as usize].rep);
-                    let p2 = pl.project_2d(verts[orig_vids[2] as usize].rep);
-                    let p3 = pl.project_2d(verts[orig_vids[3] as usize].rep);
-                    let a012 = 0.5 * cross_2d(p0, p1, p2);
-                    let a023 = 0.5 * cross_2d(p0, p2, p3);
-                    let a013 = 0.5 * cross_2d(p0, p1, p3);
-                    let a123 = 0.5 * cross_2d(p1, p2, p3);
-                    let sample_and_area = if a012 > 1e-11 && a023 > 1e-11 {
-                        let sample = if a012 >= a023 {
-                            Point2D {
-                                x: (p0.x + p1.x + p2.x) * (1.0 / 3.0),
-                                y: (p0.y + p1.y + p2.y) * (1.0 / 3.0),
-                            }
-                        } else {
-                            Point2D {
-                                x: (p0.x + p2.x + p3.x) * (1.0 / 3.0),
-                                y: (p0.y + p2.y + p3.y) * (1.0 / 3.0),
-                            }
-                        };
-                        Some((sample, a012 + a023))
-                    } else if a013 > 1e-11 && a123 > 1e-11 {
-                        let sample = if a013 >= a123 {
-                            Point2D {
-                                x: (p0.x + p1.x + p3.x) * (1.0 / 3.0),
-                                y: (p0.y + p1.y + p3.y) * (1.0 / 3.0),
-                            }
-                        } else {
-                            Point2D {
-                                x: (p1.x + p2.x + p3.x) * (1.0 / 3.0),
-                                y: (p1.y + p2.y + p3.y) * (1.0 / 3.0),
-                            }
-                        };
-                        Some((sample, a013 + a123))
-                    } else {
-                        None
-                    };
-                    if let Some((sample_2d, area)) = sample_and_area {
-                        let mut delta_w = vec![0i32; body_count];
-                        delta_w[nf.body_index] = nf.orient_sign;
-                        patches.push(FacePatch3D {
-                            plane_id: p_id,
-                            merged_planes: vec![p_id],
-                            directed_edges: fast_dir_edges.clone(),
-                            outer_vids: orig_vids.clone(),
-                            holes_vids: Vec::new(),
-                            sample_2d,
-                            area_2d: area,
-                            delta_w,
-                            alive: true,
-                        });
-                    } else {
-                        all_faces_ok = false;
-                        break;
-                    }
-                }
-            }
-            if all_faces_ok {
-                continue;
-            }
-            patches.truncate(start_patches_len);
-        }
-
-        extract_plane_face_patches_3d(
-            p_id,
-            pl,
-            plane_edges,
-            on_plane,
-            &norm_faces,
-            &verts,
-            &edges,
-            body_count,
-            options.winding_rule,
-            &mut patches,
-        );
-    }
-
-    if patches.is_empty() {
-        return BRepResult3D::default();
-    }
-
-    // Stage 3b-0: 2-Stratum Coincident Patch Deduplication in O(P) via `min_edge_id` buckets
-    let mut patches_by_min_edge: Vec<Vec<usize>> = vec![Vec::new(); edges.len()];
+/// Stage 3b-0: merge patches with the same directed edge set (up to a global sign), adding their
+/// `delta_w` and plane tags, and kill patches whose `delta_w` is all zero. This cancels coincident
+/// faces across clustered planes and bodies (for example, kissing boxes). `Surface` bodies' windings
+/// are reduced to their sign again after a merge, and their face records are merged too.
+fn dedup_coincident_patches(patches: &mut [FacePatch3D], edge_count: usize, kinds: &[BodyKind]) {
+    let body_count = kinds.len();
+    let mut patches_by_min_edge: Vec<Vec<usize>> = vec![Vec::new(); edge_count];
     for (i, patch) in patches.iter().enumerate() {
         if !patch.alive || patch.directed_edges.is_empty() {
             continue;
@@ -4381,20 +3575,174 @@ where
                 if same_edges {
                     let j_planes = core::mem::take(&mut patches[j].merged_planes);
                     let j_dw = core::mem::take(&mut patches[j].delta_w);
+                    let j_surface = core::mem::take(&mut patches[j].surface_faces);
                     merge_plane_tags(&mut patches[i].merged_planes, &j_planes);
                     for b in 0..body_count {
                         patches[i].delta_w[b] += tau * j_dw[b];
                     }
+                    patches[i]
+                        .surface_faces
+                        .extend(j_surface.into_iter().map(|(nf, s)| (nf, tau * s)));
                     patches[j].alive = false;
                 }
             }
+            reduce_surface_windings(&mut patches[i].delta_w, kinds);
             if patches[i].delta_w.iter().all(|&dw| dw == 0) {
                 patches[i].alive = false;
             }
         }
     }
+}
+
+/// Core 3D Planar B-Rep Boolean and healing execution engine.
+pub fn execute_brep_3d<F>(
+    bodies: &[&Solid3D],
+    mut predicate: F,
+    options: KernelOptions,
+) -> BRepResult3D
+where
+    F: FnMut(&[f64]) -> bool,
+{
+    let body_faces: Vec<&[Face3D]> = bodies.iter().map(|s| s.faces.as_slice()).collect();
+    let Some(cells) =
+        build_cell_complex_3d(&body_faces, &vec![BodyKind::Solid; bodies.len()], options)
+    else {
+        return BRepResult3D::default();
+    };
+    let keep: Vec<bool> = cells
+        .cell_winding
+        .iter()
+        .map(|w| w.as_ref().is_some_and(|w| predicate(w)))
+        .collect();
+    cells.extract(&keep, options)
+}
+
+/// The volume cells of an arrangement after Stage 4a, with everything Stage 4b needs to emit the
+/// boundary of any set of cells. A cell is identified by its coface root `cf` (`2 * patch` is the
+/// patch's front coface, on its canonical `+N` side; `2 * patch + 1` its back coface).
+pub(crate) struct CellComplex3D {
+    pub(crate) planes: Vec<CanonicalPlane>,
+    pub(crate) norm_faces: Vec<NormalizedInputFace>,
+    pub(crate) patches: Vec<FacePatch3D>,
+    edges: Vec<Edge3D>,
+    verts: Vec<Vert3D>,
+    center: Point3D,
+    pub(crate) diagonal: f64,
+    pub(crate) r0: f64,
+    /// Per alive patch: the cells on its `(front, back)` side. `(0, 0)` for dead patches.
+    pub(crate) patch_cells: Vec<(usize, usize)>,
+    /// Per coface index: the cell's rounded winding number per body, for cell roots that got a
+    /// label; `None` for non-roots and unlabelled roots. `Surface` bodies always read 0.
+    pub(crate) cell_winding: Vec<Option<Vec<f64>>>,
+    /// Patches that survived Stage 3b-0 but were removed by flap pruning (dead in `patches`, with
+    /// their `delta_w` intact): open sheet pieces that bound no cell.
+    pub(crate) pruned: Vec<usize>,
+}
+
+impl CellComplex3D {
+    /// Stages 4b–4d: emit the boundary between kept and dropped cells. `keep` is indexed like
+    /// `cell_winding` (only root entries are read).
+    pub(crate) fn extract(&self, keep: &[bool], options: KernelOptions) -> BRepResult3D {
+        let CellComplex3D { planes, patches, edges, verts, center, diagonal, r0, patch_cells, .. } =
+            self;
+        let (planes, patches, edges, verts) = (planes, patches, edges, verts);
+        let (center, diagonal, r0) = (*center, *diagonal, *r0);
+        let vol_keep = keep;
+        // Stage 4b: Algebraic Boundary Extraction (`b₂ = ∂₃ · c₃`) & Coplanar Seam Cancellation
+        // Group surviving patches by `(plane_id, orient_sign)`
+        let mut plane_pos_patches: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
+        let mut plane_neg_patches: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
+
+        for (f_idx, patch) in patches.iter().enumerate() {
+            if !patch.alive {
+                continue;
+            }
+            let (r_front, r_back) = patch_cells[f_idx];
+            let keep_front = vol_keep[r_front];
+            let keep_back = vol_keep[r_back];
+            if keep_back && !keep_front {
+                plane_pos_patches[patch.plane_id].push(f_idx);
+            } else if keep_front && !keep_back {
+                plane_neg_patches[patch.plane_id].push(f_idx);
+            }
+        }
+
+        let mut unified_faces_vids: Vec<PlaneFace> = Vec::new();
+        for p_id in 0..planes.len() {
+            for &(orient_sign, ref p_list) in &[
+                (1i32, &plane_pos_patches[p_id]),
+                (-1i32, &plane_neg_patches[p_id]),
+            ] {
+                if p_list.is_empty() {
+                    continue;
+                }
+                emit_patch_group(
+                    p_id,
+                    orient_sign,
+                    p_list,
+                    patches,
+                    edges,
+                    verts,
+                    &planes[p_id],
+                    &mut unified_faces_vids,
+                );
+            }
+        }
+
+        // Stage 4c: Global 3D Degree-2 Collinear Vertex Simplification
+        if options.simplify_collinear {
+            simplify_global_collinear_vertices_3d(&mut unified_faces_vids, verts, r0);
+        }
+
+        // Stage 4d: Option B — Strict Planarity Split for Warped Faces & Final BRepResult3D Assembly
+        assemble_brep_result_3d(unified_faces_vids, verts, planes, center, diagonal)
+    }
+}
+
+/// Stages 3b–4a: prune flaps, sort patches radially into volume cells, and label every cell with
+/// its winding numbers. Returns `None` when nothing survives.
+///
+/// `Surface` bodies take part in the arrangement and bound cells, but their (non-integer) winding
+/// is never evaluated: `cell_winding` reads 0 for them. The ambiguous-spoke shortcut is gated off
+/// whenever a `Surface` body is present; the early stop leaves Surface bodies out and needs only
+/// the Solid bodies closed.
+pub(crate) fn build_cell_complex_3d(
+    body_faces: &[&[Face3D]],
+    kinds: &[BodyKind],
+    options: KernelOptions,
+) -> Option<CellComplex3D> {
+    let arrangement::Arrangement3D {
+        body_count,
+        planes,
+        norm_faces,
+        faces_by_body,
+        body_min,
+        body_max,
+        verts,
+        edges,
+        mut patches,
+        center,
+        diagonal,
+        r0,
+        body_closed: _,
+        all_bodies_closed,
+        solid_bodies_closed,
+        body_kinds,
+    } = arrangement::build(body_faces, kinds, options)?;
+    let plane_dist_tol = r0;
+    let r_max = 2.0 * r0;
+    // Surface bodies never get a winding number and never seed cells.
+    let is_surface: Vec<bool> = body_kinds.iter().map(|&k| k == BodyKind::Surface).collect();
+
+    if patches.is_empty() {
+        return None;
+    }
+
+    // Stage 3b-0: 2-Stratum Coincident Patch Deduplication in O(P) via `min_edge_id` buckets
+    dedup_coincident_patches(&mut patches, edges.len(), &body_kinds);
 
     // Stage 3b: Prune open degree-1 flaps (`∂₂` 2-core) & Radial CoFace Sorting (`∂₃`)
+    let alive_before_pruning: Vec<bool> = patches.iter().map(|p| p.alive).collect();
     loop {
         let mut edge_patch_deg: Vec<u32> = vec![0; edges.len()];
         for patch in &patches {
@@ -4424,9 +3772,13 @@ where
         }
     }
 
+    let pruned: Vec<usize> = (0..patches.len())
+        .filter(|&f| alive_before_pruning[f] && !patches[f].alive)
+        .collect();
+
     let m_patches = patches.len();
     if m_patches == 0 {
-        return BRepResult3D::default();
+        return None;
     }
     let mut uf = DisjointSet::new(2 * m_patches);
     let mut edge_spokes: Vec<Vec<(usize, i32)>> = vec![Vec::new(); edges.len()];
@@ -4467,6 +3819,9 @@ where
         }
         let p_3d = patch_sample_3d[f_idx];
         for b in 0..body_count {
+            if is_surface[b] {
+                continue; // a Surface body has no winding number
+            }
             let dw = patch.delta_w[b];
             if dw == 0
                 && (p_3d.x < body_min[b].x - plane_dist_tol
@@ -4762,6 +4117,9 @@ where
         // Prefer patches whose sample point lies outside other bodies' AABBs so solid angle skips them
         let mut outside_other = true;
         for b in 0..body_count {
+            if is_surface[b] {
+                continue; // a surface's AABB says nothing about its winding
+            }
             if patch.delta_w[b] == 0
                 && p_3d.x >= body_min[b].x - plane_dist_tol
                 && p_3d.x <= body_max[b].x + plane_dist_tol
@@ -4795,12 +4153,23 @@ where
     // Process CoFace roots that have an `outside_other == true` patch first so BFS seeds from exterior patches
     cf_order.sort_by(|&a, &b| cf_patches[b][0].0.cmp(&cf_patches[a][0].0));
 
-    let allow_early_stop = all_bodies_closed && r0 <= 1e-4 * diagonal;
+    // Early stop and BFS propagation need cleanly quantized windings, so every body that bounds
+    // volume must be closed (strictly: no input edge shared between bodies).
+    // Surface bodies are left out of both: their winding is never evaluated (it reads 0, which
+    // passes the quantization checks) and the BFS does not carry it across patches. So an open
+    // shell neither blocks the early stop nor counts as a leak: a patch of the shell alone may
+    // have one cell on both sides (around the shell's free edge), which a solid patch may not.
+    let allow_early_stop = solid_bodies_closed && r0 <= 1e-4 * diagonal;
+    let only_surface_delta = |p: &FacePatch3D| {
+        (0..body_count).all(|b| is_surface[b] || p.delta_w[b] == 0)
+            && (0..body_count).any(|b| is_surface[b] && p.delta_w[b] != 0)
+    };
     let no_leaked_patches = allow_early_stop
-        && patches
-            .iter()
-            .enumerate()
-            .all(|(fi, p)| !p.alive || patch_roots[fi].0 != patch_roots[fi].1);
+        && patches.iter().enumerate().all(|(fi, p)| {
+            !p.alive || patch_roots[fi].0 != patch_roots[fi].1 || only_surface_delta(p)
+        });
+    // The delta the BFS carries across a patch: 0 for Surface bodies.
+    let solid_delta = |p: &FacePatch3D, b: usize| if is_surface[b] { 0 } else { p.delta_w[b] };
 
     let mut cf_has_int_w: Vec<bool> = vec![false; num_cf];
     let mut cf_int_w: Vec<Vec<i32>> = if no_leaked_patches {
@@ -4829,7 +4198,7 @@ where
                 let (r_front, r_back) = patch_roots[f_idx];
                 if curr_cf == r_front {
                     for b in 0..body_count {
-                        next_w[b] = cf_int_w[r_front][b] + patch.delta_w[b];
+                        next_w[b] = cf_int_w[r_front][b] + solid_delta(patch, b);
                     }
                     if !cf_has_int_w[r_back] {
                         cf_int_w[r_back].copy_from_slice(&next_w);
@@ -4841,7 +4210,7 @@ where
                     }
                 } else if curr_cf == r_back {
                     for b in 0..body_count {
-                        next_w[b] = cf_int_w[r_back][b] - patch.delta_w[b];
+                        next_w[b] = cf_int_w[r_back][b] - solid_delta(patch, b);
                     }
                     if !cf_has_int_w[r_front] {
                         cf_int_w[r_front].copy_from_slice(&next_w);
@@ -4989,108 +4358,107 @@ where
         }
     }
 
-    let mut vol_keep: Vec<bool> = vec![false; num_cf];
-    let mut w_eval = vec![0.0f64; body_count];
+    let mut cell_winding: Vec<Option<Vec<f64>>> = vec![None; num_cf];
     for cf in 0..num_cf {
         if uf.find(cf) != cf {
             continue;
         }
         if bfs_consistent && cf_has_int_w[cf] {
-            for b in 0..body_count {
-                w_eval[b] = cf_int_w[cf][b] as f64;
-            }
-            vol_keep[cf] = predicate(&w_eval);
+            cell_winding[cf] = Some(cf_int_w[cf].iter().map(|&w| w as f64).collect());
             continue;
         }
         if vol_area_sum[cf] <= 0.0 {
             continue;
         }
         let inv_a = 1.0 / vol_area_sum[cf];
-        for b in 0..body_count {
-            w_eval[b] = (vol_w_sum[cf][b] * inv_a).round();
-        }
-        vol_keep[cf] = predicate(&w_eval);
+        cell_winding[cf] = Some((0..body_count).map(|b| (vol_w_sum[cf][b] * inv_a).round()).collect());
     }
+    Some(CellComplex3D {
+        planes,
+        norm_faces,
+        patches,
+        edges,
+        verts,
+        center,
+        diagonal,
+        r0,
+        patch_cells: patch_roots,
+        cell_winding,
+        pruned,
+    })
+}
 
-    // Stage 4b: Algebraic Boundary Extraction (`b₂ = ∂₃ · c₃`) & Coplanar Seam Cancellation
-    // Group surviving patches by `(plane_id, orient_sign)`
-    let mut plane_pos_patches: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
-    let mut plane_neg_patches: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
+/// One emitted face as vertex ids, before assembly into a [`Face3D`].
+pub(crate) struct PlaneFace {
+    /// Carrier plane.
+    plane: usize,
+    /// `+1`: the face's normal is its plane's canonical normal; `-1`: the opposite.
+    orient: i32,
+    outer: Vec<u32>,
+    holes: Vec<Vec<u32>>,
+}
 
-    for (f_idx, patch) in patches.iter().enumerate() {
-        if !patch.alive {
-            continue;
-        }
-        let keep_front = vol_keep[uf.find(2 * f_idx)];
-        let keep_back = vol_keep[uf.find(2 * f_idx + 1)];
-        if keep_back && !keep_front {
-            plane_pos_patches[patch.plane_id].push(f_idx);
-        } else if keep_front && !keep_back {
-            plane_neg_patches[patch.plane_id].push(f_idx);
-        }
-    }
-
-    let mut unified_faces_vids: Vec<(usize, i32, Vec<u32>, Vec<Vec<u32>>)> = Vec::new();
-    for p_id in 0..planes.len() {
-        for &(orient_sign, ref p_list) in &[
-            (1i32, &plane_pos_patches[p_id]),
-            (-1i32, &plane_neg_patches[p_id]),
-        ] {
-            if p_list.is_empty() {
-                continue;
-            }
-            // Fast path when a carrier plane has a single surviving patch with no internal slit edges:
-            // emit its `outer_vids` and `holes_vids` directly in O(1) without re-running planar arrangement!
-            if p_list.len() == 1 {
-                let patch = &patches[p_list[0]];
-                if patch.outer_vids.len() >= 3 {
-                    let de = &patch.directed_edges;
-                    let mut has_duplicate_edge = false;
-                    for i in 0..de.len() {
-                        for j in (i + 1)..de.len() {
-                            if de[i].0 == de[j].0 {
-                                has_duplicate_edge = true;
-                                break;
-                            }
-                        }
-                        if has_duplicate_edge {
-                            break;
-                        }
-                    }
-                    if !has_duplicate_edge {
-                        let mut outer_vids = patch.outer_vids.clone();
-                        let mut holes_vids = patch.holes_vids.clone();
-                        if orient_sign < 0 {
-                            outer_vids.reverse();
-                            for h in &mut holes_vids {
-                                h.reverse();
-                            }
-                        }
-                        unified_faces_vids.push((p_id, orient_sign, outer_vids, holes_vids));
-                        continue;
+/// Stage 4b for one `(plane, orientation)` group: emit the boundary loops of the union of patches
+/// `p_list`, all on plane `p_id`. A single patch without slit edges is emitted as is; otherwise
+/// shared internal half-edges are cancelled by [`unify_coplanar_patches_3d`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_patch_group(
+    p_id: usize,
+    orient_sign: i32,
+    p_list: &[usize],
+    patches: &[FacePatch3D],
+    edges: &[Edge3D],
+    verts: &[Vert3D],
+    pl: &CanonicalPlane,
+    out_faces: &mut Vec<PlaneFace>,
+) {
+    // Fast path when a carrier plane has a single surviving patch with no internal slit edges:
+    // emit its `outer_vids` and `holes_vids` directly in O(1) without re-running planar arrangement!
+    if p_list.len() == 1 {
+        let patch = &patches[p_list[0]];
+        if patch.outer_vids.len() >= 3 {
+            let de = &patch.directed_edges;
+            let mut has_duplicate_edge = false;
+            for i in 0..de.len() {
+                for j in (i + 1)..de.len() {
+                    if de[i].0 == de[j].0 {
+                        has_duplicate_edge = true;
+                        break;
                     }
                 }
+                if has_duplicate_edge {
+                    break;
+                }
             }
-            unify_coplanar_patches_3d(
-                p_id,
-                orient_sign,
-                p_list,
-                &patches,
-                &edges,
-                &verts,
-                &planes[p_id],
-                &mut unified_faces_vids,
-            );
+            if !has_duplicate_edge {
+                let mut outer_vids = patch.outer_vids.clone();
+                let mut holes_vids = patch.holes_vids.clone();
+                if orient_sign < 0 {
+                    outer_vids.reverse();
+                    for h in &mut holes_vids {
+                        h.reverse();
+                    }
+                }
+                out_faces.push(PlaneFace {
+                    plane: p_id,
+                    orient: orient_sign,
+                    outer: outer_vids,
+                    holes: holes_vids,
+                });
+                return;
+            }
         }
     }
-
-    // Stage 4c: Global 3D Degree-2 Collinear Vertex Simplification
-    if options.simplify_collinear {
-        simplify_global_collinear_vertices_3d(&mut unified_faces_vids, &verts, r0);
-    }
-
-    // Stage 4d: Option B — Strict Planarity Split for Warped Faces & Final BRepResult3D Assembly
-    assemble_brep_result_3d(unified_faces_vids, &verts, &planes, center, diagonal)
+    unify_coplanar_patches_3d(
+        p_id,
+        orient_sign,
+        p_list,
+        patches,
+        edges,
+        verts,
+        pl,
+        out_faces,
+    );
 }
 
 /// Unify adjacent surviving patches on plane `p_id` with orientation `orient_sign ∈ {+1, -1}`
@@ -5103,7 +4471,7 @@ fn unify_coplanar_patches_3d(
     edges: &[Edge3D],
     verts: &[Vert3D],
     pl: &CanonicalPlane,
-    out_faces: &mut Vec<(usize, i32, Vec<u32>, Vec<Vec<u32>>)>,
+    out_faces: &mut Vec<PlaneFace>,
 ) {
     // Net directed edge count in canonical `+N_c` orientation (`v0 -> v1` is `+1`, `v1 -> v0` is `-1`)
     let mut net_edges: Vec<(usize, i32)> = Vec::new();
@@ -5247,9 +4615,9 @@ fn unify_coplanar_patches_3d(
         for ring in simple_rings {
             let pts_2d: Vec<Point2D> = ring.iter().map(|&vid| v_2d[to_lv(vid)]).collect();
             let area = signed_area_2d_pts(&pts_2d);
-            if area > 1e-11 {
+            if area > pl.area_eps {
                 shells.push((ring, area));
-            } else if area < -1e-11 {
+            } else if area < -pl.area_eps {
                 holes.push((ring, area.abs()));
             }
         }
@@ -5284,7 +4652,7 @@ fn unify_coplanar_patches_3d(
                 let mut best_s = 0usize;
                 let mut best_area = f64::INFINITY;
                 for (s_idx, (_, s_area)) in shells.iter().enumerate() {
-                    if *s_area <= h_area + 1e-11 {
+                    if *s_area <= h_area + pl.area_eps {
                         continue;
                     }
                     if loops_winding_2d(test_pt, core::slice::from_ref(&shells_2d[s_idx])) != 0
@@ -5307,19 +4675,24 @@ fn unify_coplanar_patches_3d(
                 h.reverse();
             }
         }
-        out_faces.push((p_id, orient_sign, outer_vids, h_list));
+        out_faces.push(PlaneFace {
+            plane: p_id,
+            orient: orient_sign,
+            outer: outer_vids,
+            holes: h_list,
+        });
     }
 }
 
 /// Stage 4c: Simplify collinear vertices that have global 3D edge degree == 2 across the entire solid.
 fn simplify_global_collinear_vertices_3d(
-    faces: &mut [(usize, i32, Vec<u32>, Vec<Vec<u32>>)],
+    faces: &mut [PlaneFace],
     verts: &[Vert3D],
     r0: f64,
 ) {
     let mut can_prune = vec![false; verts.len()];
     let mut any_gt3 = false;
-    for (_, _, outer, holes) in faces.iter() {
+    for PlaneFace { outer, holes, .. } in faces.iter() {
         if outer.len() > 3 {
             any_gt3 = true;
             for &vid in outer {
@@ -5352,7 +4725,7 @@ fn simplify_global_collinear_vertices_3d(
         }
     };
 
-    for (_, _, outer, holes) in faces.iter() {
+    for PlaneFace { outer, holes, .. } in faces.iter() {
         let n = outer.len();
         for i in 0..n {
             add_neighbor(outer[i], outer[(i + 1) % n]);
@@ -5420,7 +4793,7 @@ fn simplify_global_collinear_vertices_3d(
         }
     };
 
-    for (_, _, outer, holes) in faces.iter_mut() {
+    for PlaneFace { outer, holes, .. } in faces.iter_mut() {
         prune_ring(outer);
         for h in holes.iter_mut() {
             prune_ring(h);
@@ -5431,12 +4804,26 @@ fn simplify_global_collinear_vertices_3d(
 /// Stage 4d: Assemble `BRepResult3D`, applying Option B (strict planarity split along boundary-vertex
 /// triangulation diagonals) to any face warped beyond planarity tolerance at high `r0`.
 fn assemble_brep_result_3d(
-    unified_faces_vids: Vec<(usize, i32, Vec<u32>, Vec<Vec<u32>>)>,
+    unified_faces_vids: Vec<PlaneFace>,
     verts: &[Vert3D],
     planes: &[CanonicalPlane],
     center: Point3D,
     diagonal: f64,
 ) -> BRepResult3D {
+    assemble_brep_result_3d_tracked(unified_faces_vids, verts, planes, center, diagonal).0
+}
+
+/// [`assemble_brep_result_3d`], also returning for each output face the index of the input loop set
+/// it came from (Option B can split one input into several triangles; inputs with < 3 outer
+/// vertices are dropped).
+fn assemble_brep_result_3d_tracked(
+    unified_faces_vids: Vec<PlaneFace>,
+    verts: &[Vert3D],
+    planes: &[CanonicalPlane],
+    center: Point3D,
+    diagonal: f64,
+) -> (BRepResult3D, Vec<usize>) {
+    let mut out_origin: Vec<usize> = Vec::with_capacity(unified_faces_vids.len());
     let planar_tol = 1e-5 * diagonal;
     let mut out_faces: Vec<Face3D> = Vec::with_capacity(unified_faces_vids.len());
     let mut vert_dir_edges: Vec<Vec<(u32, i32)>> = vec![Vec::new(); verts.len()];
@@ -5459,7 +4846,13 @@ fn assemble_brep_result_3d(
         list.push((b, sign));
     };
 
-    for (p_id, orient_sign, outer_vids, holes_vids) in unified_faces_vids {
+    for (origin, face) in unified_faces_vids.into_iter().enumerate() {
+        let PlaneFace {
+            plane: p_id,
+            orient: orient_sign,
+            outer: outer_vids,
+            holes: holes_vids,
+        } = face;
         if outer_vids.len() < 3 {
             continue;
         }
@@ -5484,6 +4877,7 @@ fn assemble_brep_result_3d(
             if face_n.dot(carrier_n) < 0.0 {
                 face_n = face_n.scale(-1.0);
             }
+            out_origin.push(origin);
             out_faces.push(Face3D {
                 outer: vec![a, b, c],
                 holes: Vec::new(),
@@ -5534,6 +4928,7 @@ fn assemble_brep_result_3d(
                 let b = verts[vb as usize].rep.add(center);
                 let c = verts[vc as usize].rep.add(center);
                 let tn = compute_newell_normal(&[a, b, c]).unwrap_or(face_n);
+                out_origin.push(origin);
                 out_faces.push(Face3D {
                     outer: vec![a, b, c],
                     holes: Vec::new(),
@@ -5551,6 +4946,7 @@ fn assemble_brep_result_3d(
                     record_half_edge(h[i], h[(i + 1) % hn]);
                 }
             }
+            out_origin.push(origin);
             out_faces.push(Face3D {
                 outer: outer_3d,
                 holes: holes_3d,
@@ -5573,14 +4969,15 @@ fn assemble_brep_result_3d(
     let total_volume = solid.volume();
     let total_surface_area = solid.surface_area();
 
-    BRepResult3D {
+    let result = BRepResult3D {
         solid,
         total_volume,
         total_surface_area,
         vertex_count,
         edge_count,
         unmatched_half_edge_count,
-    }
+    };
+    (result, out_origin)
 }
 
 /// Compute the 3D Boolean union (`A ∪ B`) of two planar B-Rep solids.
@@ -5704,6 +5101,11 @@ struct WasmBRep3DBuffer {
     /// `[num_solids, for each solid: num_faces, for each face: nx, ny, nz, num_loops, for each loop: num_pts, x0, y0, z0, ...]`
     input_data: Vec<f64>,
     parsed_solids: Vec<Solid3D>,
+    /// Per parsed solid, per parsed face: its index among the raw input faces (the parser drops faces
+    /// with fewer than 3 outer points, so the two can differ). Used to report [`SourceRef`]s.
+    parsed_raw_face_index: Vec<Vec<u32>>,
+    /// Per parsed solid: the number of raw input faces, dropped ones included.
+    parsed_raw_face_count: Vec<u32>,
     solids_dirty: bool,
     /// Output flat 3D coordinates `[x0, y0, z0, x1, y1, z1, ...]`
     out_coords: Vec<f64>,
@@ -5718,6 +5120,50 @@ struct WasmBRep3DBuffer {
     out_vertex_count: u32,
     out_edge_count: u32,
     out_unmatched_he_count: u32,
+    /// Surface clip and split: 2 u32s per output face, `[body, face]` (a [`SourceRef`] in raw input
+    /// indices).
+    out_face_source: Vec<u32>,
+    /// Surface clip: output faces per group, `[inside, outside, on_boundary]` (surface split:
+    /// `[a, b, 0]`). Faces are written in group order.
+    out_group_face_counts: [u32; 3],
+    /// Surface clip: 4 f64s per group (same order): `[total_area, vertex_count, edge_count,
+    /// boundary_edge_count]`.
+    out_group_stats: [f64; 12],
+    /// Surface clip: 1 u32 (0/1) per `on_boundary` face: same normal as the solid face.
+    out_on_boundary_same_normal: Vec<u32>,
+    /// Shell clip: 6 f64s per side `[front, back]`: `[volume, surface_area, vertex_count,
+    /// edge_count, unmatched_half_edge_count, uncut_shell_area]`.
+    out_shell_side_stats: [f64; 12],
+    /// Surface split: 1 u32 per output face, its Piece (an index into its side's Pieces).
+    out_face_piece: Vec<u32>,
+    /// Surface split: 1 u32 per Piece, a's Pieces then b's: the raw index of its Source face (the
+    /// body is the side's).
+    out_piece_source: Vec<u32>,
+    /// Surface split: 1 u32 (0/1) per Piece, laid out like `out_piece_source`: is it an Overlap?
+    out_piece_overlap: Vec<u32>,
+    /// Surface split: one offset array over all Pieces, a's then b's (total Piece count + 1
+    /// entries, starting at 0): Piece `i`'s Borders are `out_borders[offsets[i]..offsets[i + 1]]`,
+    /// counted in Borders.
+    out_piece_border_offsets: Vec<u32>,
+    /// Surface split: 3 u32s per Border `[other_body, other_raw_face, side]`, side 0 front, 1 back.
+    out_borders: Vec<u32>,
+    /// Surface split: 1 u32 (0/1) per raw input face, a's faces then b's: is the Source face Split?
+    out_source_face_split: Vec<u32>,
+    /// Surface split: 1 u32 per Piece, a's Pieces then b's: its Facet (an index into its side's
+    /// Facets in `out_facets`).
+    out_piece_facet: Vec<u32>,
+    /// Surface split: for a then b, the Facet count, then per Facet `[split, face_count,
+    /// raw faces...]`. A raw input face dropped by the parser is a Facet of its own.
+    out_facets: Vec<u32>,
+    /// Surface split: 3 u32s per side `[a, b]`: `[input_face_count, split, piece_count]`.
+    out_split_meta: [u32; 6],
+    /// Diagnostics: 3 u32s each, `[code, sources_start, sources_count]`; sources index pairs in
+    /// `out_diag_sources`.
+    out_diag_meta: Vec<u32>,
+    /// Diagnostics: 2 u32s per source, `[body, face]`.
+    out_diag_sources: Vec<u32>,
+    /// Diagnostics: 1 f64 per diagnostic, NaN when it has no measure.
+    out_diag_measure: Vec<f64>,
 }
 
 impl WasmBRep3DBuffer {
@@ -5725,6 +5171,8 @@ impl WasmBRep3DBuffer {
         Self {
             input_data: Vec::new(),
             parsed_solids: Vec::new(),
+            parsed_raw_face_index: Vec::new(),
+            parsed_raw_face_count: Vec::new(),
             solids_dirty: true,
             out_coords: Vec::new(),
             out_loop_meta: Vec::new(),
@@ -5735,6 +5183,101 @@ impl WasmBRep3DBuffer {
             out_vertex_count: 0,
             out_edge_count: 0,
             out_unmatched_he_count: 0,
+            out_face_source: Vec::new(),
+            out_group_face_counts: [0; 3],
+            out_group_stats: [0.0; 12],
+            out_on_boundary_same_normal: Vec::new(),
+            out_shell_side_stats: [0.0; 12],
+            out_face_piece: Vec::new(),
+            out_piece_source: Vec::new(),
+            out_piece_overlap: Vec::new(),
+            out_piece_border_offsets: Vec::new(),
+            out_borders: Vec::new(),
+            out_source_face_split: Vec::new(),
+            out_piece_facet: Vec::new(),
+            out_facets: Vec::new(),
+            out_split_meta: [0; 6],
+            out_diag_meta: Vec::new(),
+            out_diag_sources: Vec::new(),
+            out_diag_measure: Vec::new(),
+        }
+    }
+
+    /// Write `faces` to the face output buffers (coords, loop meta, normals, triangles), with face
+    /// ids `0..faces.len()`.
+    fn write_faces<'a>(&mut self, faces: impl IntoIterator<Item = &'a Face3D>) {
+        self.out_coords.clear();
+        self.out_loop_meta.clear();
+        self.out_face_normals.clear();
+        self.out_triangles.clear();
+
+        let mut pt_cursor = 0u32;
+        for (f_idx, face) in faces.into_iter().enumerate() {
+            self.out_face_normals.push(face.normal.x);
+            self.out_face_normals.push(face.normal.y);
+            self.out_face_normals.push(face.normal.z);
+
+            let outer_cnt = face.outer.len() as u32;
+            self.out_loop_meta.push(f_idx as u32);
+            self.out_loop_meta.push(0);
+            self.out_loop_meta.push(pt_cursor);
+            self.out_loop_meta.push(outer_cnt);
+            for p in &face.outer {
+                self.out_coords.push(p.x);
+                self.out_coords.push(p.y);
+                self.out_coords.push(p.z);
+            }
+            pt_cursor += outer_cnt;
+
+            for hole in &face.holes {
+                let hole_cnt = hole.len() as u32;
+                self.out_loop_meta.push(f_idx as u32);
+                self.out_loop_meta.push(1);
+                self.out_loop_meta.push(pt_cursor);
+                self.out_loop_meta.push(hole_cnt);
+                for p in hole {
+                    self.out_coords.push(p.x);
+                    self.out_coords.push(p.y);
+                    self.out_coords.push(p.z);
+                }
+                pt_cursor += hole_cnt;
+            }
+
+            let f_num = f_idx as f64;
+            let nx = face.normal.x;
+            let ny = face.normal.y;
+            let nz = face.normal.z;
+            if face.holes.is_empty() && face.outer.len() == 3 {
+                let a = face.outer[0];
+                let b = face.outer[1];
+                let c = face.outer[2];
+                self.out_triangles.extend_from_slice(&[
+                    a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, nx, ny, nz, f_num,
+                ]);
+            } else if face.holes.is_empty() && face.outer.len() == 4 {
+                let p0 = face.outer[0];
+                let p1 = face.outer[1];
+                let p2 = face.outer[2];
+                let p3 = face.outer[3];
+                if quad_choose_diagonal_02(p0, p1, p2, p3, face.normal) {
+                    self.out_triangles.extend_from_slice(&[
+                        p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z, nx, ny, nz, f_num,
+                        p0.x, p0.y, p0.z, p2.x, p2.y, p2.z, p3.x, p3.y, p3.z, nx, ny, nz, f_num,
+                    ]);
+                } else {
+                    self.out_triangles.extend_from_slice(&[
+                        p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p3.x, p3.y, p3.z, nx, ny, nz, f_num,
+                        p1.x, p1.y, p1.z, p2.x, p2.y, p2.z, p3.x, p3.y, p3.z, nx, ny, nz, f_num,
+                    ]);
+                }
+            } else {
+                let tris = triangulate_face_3d(face);
+                for [a, b, c] in tris {
+                    self.out_triangles.extend_from_slice(&[
+                        a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, nx, ny, nz, f_num,
+                    ]);
+                }
+            }
         }
     }
 
@@ -5744,6 +5287,8 @@ impl WasmBRep3DBuffer {
         }
         self.solids_dirty = false;
         self.parsed_solids.clear();
+        self.parsed_raw_face_index.clear();
+        self.parsed_raw_face_count.clear();
         let data = &self.input_data;
         if data.is_empty() {
             return;
@@ -5760,7 +5305,8 @@ impl WasmBRep3DBuffer {
             let num_faces = data[cursor] as usize;
             cursor += 1;
             let mut faces = Vec::with_capacity(num_faces);
-            for _ in 0..num_faces {
+            let mut raw_index = Vec::with_capacity(num_faces);
+            for raw_face in 0..num_faces {
                 if cursor + 4 > data.len() {
                     break;
                 }
@@ -5802,9 +5348,12 @@ impl WasmBRep3DBuffer {
                         holes,
                         normal: Point3D::new(nx, ny, nz),
                     });
+                    raw_index.push(raw_face as u32);
                 }
             }
             self.parsed_solids.push(Solid3D { faces });
+            self.parsed_raw_face_index.push(raw_index);
+            self.parsed_raw_face_count.push(num_faces as u32);
         }
     }
 }
@@ -5845,20 +5394,7 @@ pub extern "C" fn wasm_brep3d_execute(
         }
         buf.ensure_parsed();
 
-        let rule = match winding_rule {
-            0 => WindingRule::Positive,
-            2 => WindingRule::EvenOdd,
-            _ => WindingRule::NonZero,
-        };
-        let opts = KernelOptions {
-            winding_rule: rule,
-            snap_tolerance: if snap_factor > 0.0 {
-                Some(snap_factor)
-            } else {
-                None
-            },
-            simplify_collinear: simplify_collinear != 0,
-        };
+        let opts = wasm_decode_options(winding_rule, snap_factor, simplify_collinear);
 
         let empty_solid = Solid3D { faces: Vec::new() };
         let s0 = buf.parsed_solids.first().unwrap_or(&empty_solid);
@@ -5872,79 +5408,7 @@ pub extern "C" fn wasm_brep3d_execute(
             _ => heal_3d(s0, opts),
         };
 
-        buf.out_coords.clear();
-        buf.out_loop_meta.clear();
-        buf.out_face_normals.clear();
-        buf.out_triangles.clear();
-
-        let mut pt_cursor = 0u32;
-        for (f_idx, face) in res.solid.faces.iter().enumerate() {
-            buf.out_face_normals.push(face.normal.x);
-            buf.out_face_normals.push(face.normal.y);
-            buf.out_face_normals.push(face.normal.z);
-
-            let outer_cnt = face.outer.len() as u32;
-            buf.out_loop_meta.push(f_idx as u32);
-            buf.out_loop_meta.push(0);
-            buf.out_loop_meta.push(pt_cursor);
-            buf.out_loop_meta.push(outer_cnt);
-            for p in &face.outer {
-                buf.out_coords.push(p.x);
-                buf.out_coords.push(p.y);
-                buf.out_coords.push(p.z);
-            }
-            pt_cursor += outer_cnt;
-
-            for hole in &face.holes {
-                let hole_cnt = hole.len() as u32;
-                buf.out_loop_meta.push(f_idx as u32);
-                buf.out_loop_meta.push(1);
-                buf.out_loop_meta.push(pt_cursor);
-                buf.out_loop_meta.push(hole_cnt);
-                for p in hole {
-                    buf.out_coords.push(p.x);
-                    buf.out_coords.push(p.y);
-                    buf.out_coords.push(p.z);
-                }
-                pt_cursor += hole_cnt;
-            }
-
-            let f_num = f_idx as f64;
-            let nx = face.normal.x;
-            let ny = face.normal.y;
-            let nz = face.normal.z;
-            if face.holes.is_empty() && face.outer.len() == 3 {
-                let a = face.outer[0];
-                let b = face.outer[1];
-                let c = face.outer[2];
-                buf.out_triangles.extend_from_slice(&[
-                    a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, nx, ny, nz, f_num,
-                ]);
-            } else if face.holes.is_empty() && face.outer.len() == 4 {
-                let p0 = face.outer[0];
-                let p1 = face.outer[1];
-                let p2 = face.outer[2];
-                let p3 = face.outer[3];
-                if quad_choose_diagonal_02(p0, p1, p2, p3, face.normal) {
-                    buf.out_triangles.extend_from_slice(&[
-                        p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z, nx, ny, nz, f_num,
-                        p0.x, p0.y, p0.z, p2.x, p2.y, p2.z, p3.x, p3.y, p3.z, nx, ny, nz, f_num,
-                    ]);
-                } else {
-                    buf.out_triangles.extend_from_slice(&[
-                        p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p3.x, p3.y, p3.z, nx, ny, nz, f_num,
-                        p1.x, p1.y, p1.z, p2.x, p2.y, p2.z, p3.x, p3.y, p3.z, nx, ny, nz, f_num,
-                    ]);
-                }
-            } else {
-                let tris = triangulate_face_3d(face);
-                for [a, b, c] in tris {
-                    buf.out_triangles.extend_from_slice(&[
-                        a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, nx, ny, nz, f_num,
-                    ]);
-                }
-            }
-        }
+        buf.write_faces(&res.solid.faces);
 
         buf.out_volume = res.total_volume;
         buf.out_area = res.total_surface_area;
@@ -5954,6 +5418,421 @@ pub extern "C" fn wasm_brep3d_execute(
 
         res.solid.faces.len() as u32
     })
+}
+
+/// Decode the options shared by every WASM entry. Rule codes: 0 Positive, 2 EvenOdd, else NonZero.
+/// `snap_factor > 0` is an absolute snap tolerance `r0`.
+fn wasm_decode_options(winding_rule: u32, snap_factor: f64, simplify_collinear: u32) -> KernelOptions {
+    let rule = match winding_rule {
+        0 => WindingRule::Positive,
+        2 => WindingRule::EvenOdd,
+        _ => WindingRule::NonZero,
+    };
+    KernelOptions {
+        winding_rule: rule,
+        snap_tolerance: if snap_factor > 0.0 {
+            Some(snap_factor)
+        } else {
+            None
+        },
+        simplify_collinear: simplify_collinear != 0,
+    }
+}
+
+impl WasmBRep3DBuffer {
+    /// Map a kernel [`SourceRef`] (parsed face index) back to the raw input face index.
+    fn raw_source(&self, src: SourceRef) -> SourceRef {
+        let face = self
+            .parsed_raw_face_index
+            .get(src.body as usize)
+            .and_then(|m| m.get(src.face as usize))
+            .copied()
+            .unwrap_or(src.face);
+        SourceRef { body: src.body, face }
+    }
+
+    /// Append one surface-split side's Facets (body `body`, `raw_count` raw input faces) to
+    /// `out_facets` in raw face indices, and its Pieces' Facets to `out_piece_facet`. Raw faces the
+    /// parser dropped become Facets of their own; Facets stay ordered by first face.
+    fn write_raw_facets(&mut self, body: u32, raw_count: u32, side: &SurfaceSplitSide3D) {
+        /// A Facet in raw input face indices.
+        struct RawFacet {
+            /// Its raw input faces, ascending.
+            faces: Vec<u32>,
+            split: bool,
+            /// Its index in `side.facets`, or `None` for a degenerate face's own Facet.
+            facet: Option<usize>,
+        }
+        let mut facets: Vec<RawFacet> = side
+            .facets
+            .iter()
+            .enumerate()
+            .map(|(k, f)| {
+                let mut faces: Vec<u32> = f
+                    .faces
+                    .iter()
+                    .map(|&face| self.raw_source(SourceRef { body, face }).face)
+                    .collect();
+                faces.sort_unstable();
+                RawFacet { faces, split: f.split, facet: Some(k) }
+            })
+            .collect();
+        let mut covered = vec![false; raw_count as usize];
+        for &face in facets.iter().flat_map(|f| &f.faces) {
+            if let Some(c) = covered.get_mut(face as usize) {
+                *c = true;
+            }
+        }
+        for (face, _) in covered.iter().enumerate().filter(|(_, &c)| !c) {
+            facets.push(RawFacet { faces: vec![face as u32], split: false, facet: None });
+        }
+        facets.sort_by_key(|f| f.faces.first().copied());
+        let mut raw_facet = vec![0u32; side.facets.len()];
+        self.out_facets.push(facets.len() as u32);
+        for (r, f) in facets.iter().enumerate() {
+            if let Some(k) = f.facet {
+                raw_facet[k] = r as u32;
+            }
+            self.out_facets.extend([f.split as u32, f.faces.len() as u32]);
+            self.out_facets.extend_from_slice(&f.faces);
+        }
+        self.out_piece_facet
+            .extend(side.piece_facet.iter().map(|&f| raw_facet[f as usize]));
+    }
+
+    fn write_diagnostics(&mut self, diagnostics: &[Diagnostic]) {
+        self.out_diag_meta.clear();
+        self.out_diag_sources.clear();
+        self.out_diag_measure.clear();
+        for d in diagnostics {
+            self.out_diag_meta.push(d.code as u32);
+            self.out_diag_meta.push((self.out_diag_sources.len() / 2) as u32);
+            self.out_diag_meta.push(d.sources.len() as u32);
+            for &src in &d.sources {
+                let raw = self.raw_source(src);
+                self.out_diag_sources.push(raw.body);
+                self.out_diag_sources.push(raw.face);
+            }
+            self.out_diag_measure.push(d.measure.unwrap_or(f64::NAN));
+        }
+    }
+}
+
+/// Clip input body 0 (an open surface) by input body 1 (a solid).
+///
+/// Writes the pieces to the face output buffers in group order inside, outside, on_boundary
+/// (`wasm_brep3d_get_out_group_face_counts_ptr`), one `[body, face]` source per face, per-group
+/// stats, the on-boundary same-normal flags, and the diagnostics. The generic getters (volume 0,
+/// area, vertex, edge and unmatched counts, the last being open edges) total the three groups.
+/// Returns the total face count.
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_clip_surface(
+    winding_rule: u32,
+    snap_factor: f64,
+    simplify_collinear: u32,
+) -> u32 {
+    WASM_BREP3D_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.ensure_parsed();
+        let opts = wasm_decode_options(winding_rule, snap_factor, simplify_collinear);
+        let empty = Solid3D { faces: Vec::new() };
+        let surface = buf.parsed_solids.first().unwrap_or(&empty);
+        let solid = buf.parsed_solids.get(1).unwrap_or(&empty);
+        let res = surface_clip::clip_surface_faces_by_solid(&surface.faces, &solid.faces, opts);
+
+        let groups = [&res.inside, &res.outside, &res.on_boundary];
+        buf.write_faces(groups.iter().flat_map(|g| g.faces.iter()));
+        buf.out_face_source.clear();
+        for (g_idx, g) in groups.iter().enumerate() {
+            for &src in &g.source {
+                let raw = buf.raw_source(src);
+                buf.out_face_source.push(raw.body);
+                buf.out_face_source.push(raw.face);
+            }
+            buf.out_group_face_counts[g_idx] = g.faces.len() as u32;
+            buf.out_group_stats[4 * g_idx] = g.total_area;
+            buf.out_group_stats[4 * g_idx + 1] = g.vertex_count as f64;
+            buf.out_group_stats[4 * g_idx + 2] = g.edge_count as f64;
+            buf.out_group_stats[4 * g_idx + 3] = g.boundary_edge_count as f64;
+        }
+        buf.out_on_boundary_same_normal = res
+            .on_boundary_same_normal
+            .iter()
+            .map(|&same| same as u32)
+            .collect();
+        buf.write_diagnostics(&res.diagnostics);
+        // The generic getters total the three groups; open edges count as unmatched.
+        buf.out_volume = 0.0;
+        buf.out_area = groups.iter().fold(0.0, |a, g| a + g.total_area);
+        buf.out_vertex_count = groups.iter().map(|g| g.vertex_count as u32).sum();
+        buf.out_edge_count = groups.iter().map(|g| g.edge_count as u32).sum();
+        buf.out_unmatched_he_count = groups.iter().map(|g| g.boundary_edge_count as u32).sum();
+
+        groups.iter().map(|g| g.faces.len() as u32).sum()
+    })
+}
+
+/// Split input bodies 0 (surface a) and 1 (surface b) by each other.
+///
+/// Writes the faces of a's Pieces then b's to the face output buffers
+/// (`wasm_brep3d_get_out_group_face_counts_ptr` gives `[a, b, 0]`), with per face its `[body,
+/// face]` source and its Piece (`wasm_brep3d_get_out_face_piece_ptr`), per side its stats
+/// (`wasm_brep3d_get_out_group_stats_ptr`, groups 0 and 1) and meta
+/// (`wasm_brep3d_get_out_split_meta_ptr`), per Piece its Source face
+/// (`wasm_brep3d_get_out_piece_source_ptr`), Overlap flag (`wasm_brep3d_get_out_piece_overlap_ptr`),
+/// Facet (`wasm_brep3d_get_out_piece_facet_ptr`) and Borders (`wasm_brep3d_get_out_borders_ptr`,
+/// sliced by `wasm_brep3d_get_out_piece_border_offsets_ptr`), per raw input face its Split flag
+/// (`wasm_brep3d_get_out_source_face_split_ptr`), per side its Facets
+/// (`wasm_brep3d_get_out_facets_ptr`, `_len`), and the diagnostics. The generic getters (volume
+/// 0, area, vertex, edge and unmatched counts, the last being open edges) total the two sides.
+/// Returns the total face count.
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_split_surfaces(
+    winding_rule: u32,
+    snap_factor: f64,
+    simplify_collinear: u32,
+) -> u32 {
+    WASM_BREP3D_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.ensure_parsed();
+        let opts = wasm_decode_options(winding_rule, snap_factor, simplify_collinear);
+        let empty = Solid3D { faces: Vec::new() };
+        let a = buf.parsed_solids.first().unwrap_or(&empty);
+        let b = buf.parsed_solids.get(1).unwrap_or(&empty);
+        let res = surface_split::split_surface_faces(&a.faces, &b.faces, opts);
+
+        let sides = [&res.a, &res.b];
+        buf.write_faces(sides.iter().flat_map(|s| s.pieces.faces.iter()));
+        buf.out_face_source.clear();
+        buf.out_face_piece.clear();
+        buf.out_piece_source.clear();
+        buf.out_piece_overlap.clear();
+        buf.out_piece_border_offsets.clear();
+        buf.out_piece_border_offsets.push(0);
+        buf.out_borders.clear();
+        buf.out_source_face_split.clear();
+        buf.out_piece_facet.clear();
+        buf.out_facets.clear();
+        buf.out_group_face_counts = [0; 3];
+        buf.out_group_stats = [0.0; 12];
+        for (i, side) in sides.iter().enumerate() {
+            let g = &side.pieces;
+            for &src in &g.source {
+                let raw = buf.raw_source(src);
+                buf.out_face_source.extend([raw.body, raw.face]);
+            }
+            buf.out_face_piece.extend_from_slice(&side.piece);
+            for &src in &side.piece_source {
+                let raw = buf.raw_source(src);
+                buf.out_piece_source.push(raw.face);
+            }
+            buf.out_piece_overlap.extend(side.overlap.iter().map(|&o| o as u32));
+            for list in &side.borders {
+                for border in list {
+                    let raw = buf.raw_source(border.other);
+                    let side = (border.side == ShellSide::Back) as u32;
+                    buf.out_borders.extend([raw.body, raw.face, side]);
+                }
+                let end = (buf.out_borders.len() / 3) as u32;
+                buf.out_piece_border_offsets.push(end);
+            }
+            let raw_count = buf.parsed_raw_face_count.get(i).copied().unwrap_or(0);
+            let mut split = vec![0u32; raw_count as usize];
+            for (f, &is_split) in side.source_face_split.iter().enumerate() {
+                let raw = buf.raw_source(SourceRef { body: i as u32, face: f as u32 });
+                if let Some(slot) = split.get_mut(raw.face as usize) {
+                    *slot = is_split as u32;
+                }
+            }
+            buf.out_source_face_split.extend(split);
+            buf.write_raw_facets(i as u32, raw_count, side);
+            buf.out_split_meta[3 * i..3 * i + 3].copy_from_slice(&[
+                raw_count,
+                side.split as u32,
+                side.piece_source.len() as u32,
+            ]);
+            buf.out_group_face_counts[i] = g.faces.len() as u32;
+            buf.out_group_stats[4 * i..4 * i + 4].copy_from_slice(&[
+                g.total_area,
+                g.vertex_count as f64,
+                g.edge_count as f64,
+                g.boundary_edge_count as f64,
+            ]);
+        }
+        buf.write_diagnostics(&res.diagnostics);
+        // The generic getters total the two sides; open edges count as unmatched.
+        let groups = || sides.iter().map(|s| &s.pieces);
+        buf.out_volume = 0.0;
+        buf.out_area = groups().fold(0.0, |a, g| a + g.total_area);
+        buf.out_vertex_count = groups().map(|g| g.vertex_count as u32).sum();
+        buf.out_edge_count = groups().map(|g| g.edge_count as u32).sum();
+        buf.out_unmatched_he_count = groups().map(|g| g.boundary_edge_count as u32).sum();
+
+        groups().map(|g| g.faces.len() as u32).sum()
+    })
+}
+
+/// Split input body 0 (a solid) by input body 1 (a shell).
+///
+/// Writes both sides to the face output buffers in order front, back
+/// (`wasm_brep3d_get_out_group_face_counts_ptr` gives `[front, back, 0]`), per-side stats
+/// (`wasm_brep3d_get_out_shell_side_stats_ptr`) and the diagnostics. The generic getters (volume,
+/// area, vertex, edge and unmatched counts) total the two sides. Returns the total face count.
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_split_solid_by_shell(
+    winding_rule: u32,
+    snap_factor: f64,
+    simplify_collinear: u32,
+) -> u32 {
+    WASM_BREP3D_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.ensure_parsed();
+        let opts = wasm_decode_options(winding_rule, snap_factor, simplify_collinear);
+        let empty = Solid3D { faces: Vec::new() };
+        let solid = buf.parsed_solids.first().unwrap_or(&empty);
+        let shell = buf.parsed_solids.get(1).unwrap_or(&empty);
+        let (front, back) =
+            shell_clip::split_solid_faces_by_shell(&solid.faces, &shell.faces, opts);
+        let sides = [&front, &back];
+
+        buf.write_faces(sides.iter().flat_map(|r| r.result.solid.faces.iter()));
+        buf.out_face_source.clear();
+        buf.out_group_face_counts = [0; 3];
+        buf.out_shell_side_stats = [0.0; 12];
+        for (i, res) in sides.iter().enumerate() {
+            let r = &res.result;
+            buf.out_group_face_counts[i] = r.solid.faces.len() as u32;
+            buf.out_shell_side_stats[6 * i..6 * i + 6].copy_from_slice(&[
+                r.total_volume,
+                r.total_surface_area,
+                r.vertex_count as f64,
+                r.edge_count as f64,
+                r.unmatched_half_edge_count as f64,
+                res.uncut_shell_area,
+            ]);
+        }
+        buf.write_diagnostics(&front.diagnostics);
+        // The generic getters total the two sides.
+        let written = || sides.iter().map(|r| &r.result);
+        buf.out_volume = written().fold(0.0, |a, r| a + r.total_volume);
+        buf.out_area = written().fold(0.0, |a, r| a + r.total_surface_area);
+        buf.out_vertex_count = written().map(|r| r.vertex_count as u32).sum();
+        buf.out_edge_count = written().map(|r| r.edge_count as u32).sum();
+        buf.out_unmatched_he_count = written().map(|r| r.unmatched_half_edge_count as u32).sum();
+
+        buf.out_group_face_counts.iter().sum()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_face_piece_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_face_piece.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_piece_source_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_piece_source.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_piece_overlap_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_piece_overlap.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_piece_border_offsets_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_piece_border_offsets.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_borders_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_borders.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_source_face_split_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_source_face_split.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_piece_facet_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_piece_facet.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_facets_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_facets.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_facets_len() -> u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_facets.len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_split_meta_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_split_meta.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_shell_side_stats_ptr() -> *const f64 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_shell_side_stats.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_face_source_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_face_source.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_group_face_counts_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_group_face_counts.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_group_stats_ptr() -> *const f64 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_group_stats.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_on_boundary_same_normal_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_on_boundary_same_normal.as_ptr())
+}
+
+/// The highest diagnostic wire code this kernel can emit. Lets the TypeScript wrapper check that it
+/// knows every code.
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_diag_code_max() -> u32 {
+    DiagnosticCode::ALL
+        .iter()
+        .map(|&c| c as u32)
+        .max()
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_diag_count() -> usize {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_diag_measure.len())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_diag_meta_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_diag_meta.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_diag_sources_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_diag_sources.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_diag_sources_len() -> usize {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_diag_sources.len())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_diag_measure_ptr() -> *const f64 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_diag_measure.as_ptr())
 }
 
 #[no_mangle]
@@ -6023,7 +5902,55 @@ pub extern "C" fn wasm_brep3d_get_out_unmatched_he_count() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostic_wire_codes_are_one_to_n_in_order() {
+        use super::DiagnosticCode;
+        // Exhaustive on purpose: a new variant stops this compiling until it gets an arm here,
+        // which is the reminder to list it in `ALL` (and in `src/diagnostics.ts`).
+        let in_all = |c: DiagnosticCode| match c {
+            DiagnosticCode::OppositeDuplicateFaces
+            | DiagnosticCode::MisorientedShell
+            | DiagnosticCode::PartialCut
+            | DiagnosticCode::UntouchedComponent => {
+                DiagnosticCode::ALL.contains(&c)
+            }
+        };
+        assert!(in_all(DiagnosticCode::OppositeDuplicateFaces));
+        for (i, &c) in DiagnosticCode::ALL.iter().enumerate() {
+            assert_eq!(c as u32, i as u32 + 1, "{c:?}");
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn arrangement_build_of_one_box_is_its_own_cell_complex() {
+        // A 10x10x10 box: 6 carrier planes, 8 vertices, 12 edges, 6 face patches.
+        let b = Solid3D::from_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let arr = arrangement::build(&[&b.faces], &[BodyKind::Solid], KernelOptions::default())
+            .expect("non-empty input builds an arrangement");
+
+        assert_eq!(arr.planes.len(), 6);
+        assert_eq!(arr.norm_faces.len(), 6);
+        assert_eq!(arr.verts.iter().filter(|v| v.alive).count(), 8);
+        assert_eq!(arr.edges.iter().filter(|e| e.alive).count(), 12);
+        assert_eq!(arr.patches.iter().filter(|p| p.alive).count(), 6);
+        assert_eq!(arr.center, Point3D::new(5.0, 5.0, 5.0));
+        // Default snap radius is 1e-8 of the bounding-box diagonal (10 * sqrt 3).
+        assert!((arr.r0 - 1e-8 * 300f64.sqrt()).abs() < 1e-20, "r0 = {}", arr.r0);
+        // Every normalized face remembers which input body and face it came from.
+        let mut src: Vec<(usize, usize)> =
+            arr.norm_faces.iter().map(|nf| (nf.body_index, nf.face_index)).collect();
+        src.sort();
+        assert_eq!(src, (0..6).map(|f| (0, f)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn arrangement_build_of_nothing_is_none() {
+        let empty = Solid3D::new(Vec::new());
+        assert!(arrangement::build(&[], &[], KernelOptions::default()).is_none());
+        assert!(arrangement::build(&[&empty.faces], &[BodyKind::Solid], KernelOptions::default()).is_none());
+    }
 
     #[test]
     fn test_3d_overlapping_boxes_inclusion_exclusion_and_manifold() {
