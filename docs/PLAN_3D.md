@@ -47,6 +47,8 @@ Because all edges in a planar B-Rep are straight 3D line segments, running 0-str
 4. **Tube-Tube 3D Segment Intersection**: If two coplanar or intersecting 3D edges $e_1, e_2$ cross in $\mathbb{R}^3$ within $2r_0$, spawn/find a 3D vertex ball $v_{\text{int}}$ at the closest midpoint and split both edges in $E_{3D}$.
 5. **Coincident 3D Edge Deduplication**: Merge duplicate 3D edges connecting the same canonical vertex pair $(v_a, v_b)$.
 
+**Split-only first pass.** Before any of the steps above, the first iteration only splits each edge at the vertices that already lie on it to rounding ($10^{-6} r_0$); it merges and contracts nothing, and it measures input positions, not representatives (the plane projection may already have moved a representative off the edge it lies on). Merging first can move an edge's endpoint by up to $r_{\max}$, swinging the edge off a vertex that lay exactly on it. The typical victim is a Stage 1 chord ending exactly on an open surface's boundary edge: only one plane pins that edge, so nothing pulls it back, the T-junction is never split, and the chord dangles. Snapped T-junctions and crossings wait for the regular passes; the split pass widens the active vertex set rather than replacing it. (A split-first pass that also used the snapped tolerance and tube-tube crossings broke coarse-tolerance Booleans, so it stays exact-only.)
+
 ### Stage 3: 2D Face Patch Extraction ($\partial_2$) & 3D Radial Volume Extraction ($\partial_3$)
 1. **Stage 3a — Planar 2D Arrangement on Each Plane $\pi_c$ ($\partial_2$)**:
    - Collect all surviving active 3D edges $e = (v_0, v_1) \in E_{3D}$ whose endpoints lie on $\pi_c$ (within $\max(r(v), 4r_0)$).
@@ -54,6 +56,7 @@ Because all edges in a planar B-Rep are straight 3D line segments, running 0-str
    - For each bounded 2D face cell $R_m$ on $\pi_c$:
      - Compute a guaranteed interior 2D sample point $(u_m, v_m)$ via Left-Normal Ray-Cast.
      - Evaluate the net signed surface multiplicity $\Delta w_b(R_m) \in \mathbb{Z}$ for each body $b$ by summing `orient_sign` over all input faces of body $b$ on $\pi_c$ that contain $(u_m, v_m)$.
+     - For an open-surface body (`BodyKind::Surface`), reduce $\Delta w_b(R_m)$ to its sign (`reduce_surface_windings`): the multiplicity of a sheet means nothing (a sheet exported twice is still one sheet), only which side is its front. Surface bodies never get a winding number in Stage 4 (it reads 0) and never seed or carry the BFS.
      - Retain $R_m$ as an active 3D Face Patch $f_m$ whenever $\exists b: \Delta w_b(R_m) \ne 0$.
 2. **Stage 3b — Radial CoFace Sorting Around 3D Edges & Volume Shell Extraction ($\partial_3$)**:
    - Each active 3D Face Patch $f_m$ has two `CoFace`s: `cf_front = 2*m` (normal $+\mathbf{N}_c$) and `cf_back = 2*m + 1` (normal $-\mathbf{N}_c$).

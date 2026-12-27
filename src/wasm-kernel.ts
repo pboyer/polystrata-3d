@@ -22,6 +22,27 @@ export interface Polystrata3DWasmExports {
   wasm_brep3d_get_out_vertex_count: () => number;
   wasm_brep3d_get_out_edge_count: () => number;
   wasm_brep3d_get_out_unmatched_he_count: () => number;
+  wasm_brep3d_clip_surface: (
+    windingRule: number,
+    snapFactor: number,
+    simplifyCollinear: number,
+  ) => number;
+  wasm_brep3d_split_solid_by_shell: (
+    windingRule: number,
+    snapFactor: number,
+    simplifyCollinear: number,
+  ) => number;
+  wasm_brep3d_get_out_shell_side_stats_ptr: () => number;
+  wasm_brep3d_get_out_face_source_ptr: () => number;
+  wasm_brep3d_get_out_group_face_counts_ptr: () => number;
+  wasm_brep3d_get_out_group_stats_ptr: () => number;
+  wasm_brep3d_get_out_on_boundary_same_normal_ptr: () => number;
+  wasm_brep3d_diag_code_max: () => number;
+  wasm_brep3d_get_out_diag_count: () => number;
+  wasm_brep3d_get_out_diag_meta_ptr: () => number;
+  wasm_brep3d_get_out_diag_sources_ptr: () => number;
+  wasm_brep3d_get_out_diag_sources_len: () => number;
+  wasm_brep3d_get_out_diag_measure_ptr: () => number;
 }
 
 let wasmExports: Polystrata3DWasmExports | null = null;

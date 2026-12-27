@@ -1191,7 +1191,7 @@ function drawWireSolid(
       if (ring.length < 2) continue;
       ctx.beginPath();
       for (let i = 0; i < ring.length; i++) {
-        const pr = projectPoint3D(ring[i], cam, w, h);
+        const pr = projectPoint3D(ring[i]!, cam, w, h);
         if (i === 0) ctx.moveTo(pr.sx, pr.sy);
         else ctx.lineTo(pr.sx, pr.sy);
       }

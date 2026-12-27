@@ -17,8 +17,9 @@ export type WindingRule = "positive" | "nonZero" | "evenOdd";
 export interface KernelOptions {
   /**
    * Explicit base snap tolerance `r0` in world units.
-   * When omitted or `<= 0`, the kernel automatically selects a scale-aware tolerance
-   * (`1e-9 * boundingBoxDiagonal`) and caps vertex tolerance ball growth at `r_max = 4 * r0`.
+   * When omitted or `<= 0`, the kernel selects a scale-aware tolerance (`1e-8 * boundingBoxDiagonal`).
+   * A value below `1e-9 * boundingBoxDiagonal` is raised to that floor. Vertex tolerance balls grow
+   * to at most `r_max = 2 * r0`. (`boundingBoxDiagonal` is at least `1`.)
    */
   snapTolerance?: number;
   /**
@@ -111,4 +112,87 @@ export interface WasmBRep3DResult {
   readonly loopMeta: Uint32Array;
   readonly faceNormals: Float64Array;
   readonly triangles: Float64Array;
+}
+
+/**
+ * An open (or closed) surface: any set of planar faces. Face order is the index reported in
+ * {@link SourceRef.face}.
+ */
+export interface Surface3D {
+  faces: Face3D[];
+}
+
+/**
+ * Provenance of an output face: input `body` (its position in the operation's arguments, so `0`
+ * for the surface of `clipSurface`) and the index of the face in that body's input `faces`.
+ */
+export interface SourceRef {
+  body: number;
+  face: number;
+}
+
+/**
+ * One group of clipped surface pieces.
+ */
+export interface SurfacePieces3D {
+  faces: Face3D[];
+  /** One entry per face in `faces`: the input face it was cut from. */
+  source: SourceRef[];
+  /** Triangulation of `faces`; `faceIndex` indexes this group's `faces`. */
+  triangles: Triangle3D[];
+  totalArea: number;
+  vertexCount: number;
+  edgeCount: number;
+  /** Open (unmatched) edges of the group; greater than 0 for an open sheet. */
+  boundaryEdgeCount: number;
+}
+
+/** What a {@link Diagnostic} reports (one name per kernel wire code; see `DIAGNOSTIC_CODES`). */
+export type { DiagnosticCode } from "./diagnostics.js";
+import type { DiagnosticCode } from "./diagnostics.js";
+
+/**
+ * A problem found in the input. Operations never throw on geometry: they return a result plus a list
+ * of diagnostics.
+ */
+export interface Diagnostic {
+  code: DiagnosticCode;
+  /** The input faces involved. */
+  sources: SourceRef[];
+  /** A size for the problem (an area, a length, ...) as documented on the code, or `null`. */
+  measure: number | null;
+}
+
+/**
+ * Output of `clipSurface`: the surface cut into the pieces inside the solid, outside it, and lying
+ * on its boundary.
+ */
+export interface SurfaceClipResult3D {
+  inside: SurfacePieces3D;
+  outside: SurfacePieces3D;
+  onBoundary: SurfacePieces3D;
+  /** One entry per `onBoundary` face: does its normal agree with the solid face it lies on? */
+  onBoundarySameNormal: boolean[];
+  diagnostics: Diagnostic[];
+}
+
+/** A side of a shell: `"front"` is where its face normals point, `"back"` the other side. */
+export type ShellSide = "front" | "back";
+
+/** One side of a solid cut by a shell (`splitSolidByShell`). */
+export interface ShellClipResult3D {
+  /** Watertight (`unmatchedHalfEdgeCount === 0`) for a closed input solid. */
+  result: BRepResult3D;
+  /**
+   * Shell area inside the solid that separates nothing (pieces that end or float inside it). When
+   * non-zero, a `partialCut` diagnostic carries the same area.
+   */
+  uncutShellArea: number;
+  diagnostics: Diagnostic[];
+}
+
+/** Output of `splitSolidByShell`: both sides, cut from the same cells. */
+export interface ShellSplitResult3D {
+  front: ShellClipResult3D;
+  back: ShellClipResult3D;
 }

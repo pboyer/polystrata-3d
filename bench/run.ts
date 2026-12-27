@@ -1,5 +1,6 @@
 import { LIBRARY_ADAPTERS_3D } from "./adapters3d.js";
 import { initManifoldWasm } from "./manifold-wasm.js";
+import { runCanopyBlockBenchmarks3D } from "./canopy-block3d.js";
 import { runFullBenchmarkSuite3D } from "./runner3d.js";
 
 function pad(str: string, width: number, rightAlign = false): string {
@@ -112,6 +113,28 @@ async function main(): Promise<void> {
     const fvStr = `${st.fullyValidScenarios}/${st.scenarios} (${fvPct}%)`;
     console.log(
       `${pad(st.libraryName, 20)} | ${pad(Math.round(st.opsPerSec).toLocaleString(), 12, true)} | ${pad(st.totalMs.toFixed(1), 11, true)} | ${pad(mStr, 14, true)} | ${pad(vStr, 14, true)} | ${pad(fvStr, 14, true)} | ${pad(String(st.crashes), 8, true)}`,
+    );
+  }
+  const canopyBlock = runCanopyBlockBenchmarks3D(60, logProgress);
+  if (process.stderr.isTTY) process.stderr.write("\r" + " ".repeat(76) + "\r");
+  console.log(
+    "================================================================================================================",
+  );
+  console.log("  CANOPY-AND-BLOCK SURFACE CLIPPING (clipSurface: open canopy surface cut by a closed block; polystrata-3d only)");
+  console.log(
+    "================================================================================================================",
+  );
+  console.log(
+    `${pad("Workload", 40)} | ${pad("Faces R/S", 9, true)} | ${pad("Ops/sec", 10, true)} | ${pad("Mean (ms)", 10, true)} | ${pad("p50 (ms)", 9, true)} | ${pad("p95 (ms)", 9, true)} | ${pad("In/Out/On", 11, true)} | ${pad("Area Err", 9, true)} | Status`,
+  );
+  console.log(
+    `${"-".repeat(40)}-+-${"-".repeat(9)}-+-${"-".repeat(10)}-+-${"-".repeat(10)}-+-${"-".repeat(9)}-+-${"-".repeat(9)}-+-${"-".repeat(11)}-+-${"-".repeat(9)}-+--------`,
+  );
+  for (const r of canopyBlock) {
+    const w = r.workload;
+    const ok = !r.errorMessage && Number.isFinite(r.areaError) && r.areaError < 1e-6;
+    console.log(
+      `${pad(w.name, 40)} | ${pad(`${w.canopy.faces.length}/${w.block.faces.length}`, 9, true)} | ${pad(r.opsPerSec > 0 ? Math.round(r.opsPerSec).toLocaleString() : "ERR", 10, true)} | ${pad(Number.isFinite(r.meanMs) ? r.meanMs.toFixed(3) : "ERR", 10, true)} | ${pad(Number.isFinite(r.p50Ms) ? r.p50Ms.toFixed(3) : "ERR", 9, true)} | ${pad(Number.isFinite(r.p95Ms) ? r.p95Ms.toFixed(3) : "ERR", 9, true)} | ${pad(`${r.insideFaces}/${r.outsideFaces}/${r.onBoundaryFaces}`, 11, true)} | ${pad(Number.isFinite(r.areaError) ? r.areaError.toExponential(1) : "NaN", 9, true)} | ${r.errorMessage ? "CRASH" : ok ? "PASS" : "AREA-FAIL"}`,
     );
   }
   console.log("");
