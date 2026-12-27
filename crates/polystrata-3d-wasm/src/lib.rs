@@ -30,12 +30,16 @@
 mod arrangement;
 mod shell_clip;
 mod surface_clip;
+mod surface_split;
 
 #[cfg(test)]
 mod test_support;
 
 pub use shell_clip::{split_solid_by_shell, ShellClipResult3D, ShellSide};
 pub use surface_clip::{clip_surface_by_solid, SurfaceClipResult3D, SurfacePieces3D};
+pub use surface_split::{
+    split_surfaces, Border3D, Facet3D, SurfaceSplitResult3D, SurfaceSplitSide3D,
+};
 
 /// A 2D point in double-precision (`f64`) carrier-plane coordinates.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -4385,7 +4389,7 @@ pub(crate) fn build_cell_complex_3d(
 }
 
 /// One emitted face as vertex ids, before assembly into a [`Face3D`].
-struct PlaneFace {
+pub(crate) struct PlaneFace {
     /// Carrier plane.
     plane: usize,
     /// `+1`: the face's normal is its plane's canonical normal; `-1`: the opposite.
@@ -4398,7 +4402,7 @@ struct PlaneFace {
 /// `p_list`, all on plane `p_id`. A single patch without slit edges is emitted as is; otherwise
 /// shared internal half-edges are cancelled by [`unify_coplanar_patches_3d`].
 #[allow(clippy::too_many_arguments)]
-fn emit_patch_group(
+pub(crate) fn emit_patch_group(
     p_id: usize,
     orient_sign: i32,
     p_list: &[usize],
@@ -5100,6 +5104,8 @@ struct WasmBRep3DBuffer {
     /// Per parsed solid, per parsed face: its index among the raw input faces (the parser drops faces
     /// with fewer than 3 outer points, so the two can differ). Used to report [`SourceRef`]s.
     parsed_raw_face_index: Vec<Vec<u32>>,
+    /// Per parsed solid: the number of raw input faces, dropped ones included.
+    parsed_raw_face_count: Vec<u32>,
     solids_dirty: bool,
     /// Output flat 3D coordinates `[x0, y0, z0, x1, y1, z1, ...]`
     out_coords: Vec<f64>,
@@ -5114,10 +5120,11 @@ struct WasmBRep3DBuffer {
     out_vertex_count: u32,
     out_edge_count: u32,
     out_unmatched_he_count: u32,
-    /// Surface clip: 2 u32s per output face, `[body, face]` (a [`SourceRef`] in raw input indices).
+    /// Surface clip and split: 2 u32s per output face, `[body, face]` (a [`SourceRef`] in raw input
+    /// indices).
     out_face_source: Vec<u32>,
-    /// Surface clip: output faces per group, `[inside, outside, on_boundary]`. Faces are written in
-    /// group order.
+    /// Surface clip: output faces per group, `[inside, outside, on_boundary]` (surface split:
+    /// `[a, b, 0]`). Faces are written in group order.
     out_group_face_counts: [u32; 3],
     /// Surface clip: 4 f64s per group (same order): `[total_area, vertex_count, edge_count,
     /// boundary_edge_count]`.
@@ -5127,6 +5134,29 @@ struct WasmBRep3DBuffer {
     /// Shell clip: 6 f64s per side `[front, back]`: `[volume, surface_area, vertex_count,
     /// edge_count, unmatched_half_edge_count, uncut_shell_area]`.
     out_shell_side_stats: [f64; 12],
+    /// Surface split: 1 u32 per output face, its Piece (an index into its side's Pieces).
+    out_face_piece: Vec<u32>,
+    /// Surface split: 1 u32 per Piece, a's Pieces then b's: the raw index of its Source face (the
+    /// body is the side's).
+    out_piece_source: Vec<u32>,
+    /// Surface split: 1 u32 (0/1) per Piece, laid out like `out_piece_source`: is it an Overlap?
+    out_piece_overlap: Vec<u32>,
+    /// Surface split: one offset array over all Pieces, a's then b's (total Piece count + 1
+    /// entries, starting at 0): Piece `i`'s Borders are `out_borders[offsets[i]..offsets[i + 1]]`,
+    /// counted in Borders.
+    out_piece_border_offsets: Vec<u32>,
+    /// Surface split: 3 u32s per Border `[other_body, other_raw_face, side]`, side 0 front, 1 back.
+    out_borders: Vec<u32>,
+    /// Surface split: 1 u32 (0/1) per raw input face, a's faces then b's: is the Source face Split?
+    out_source_face_split: Vec<u32>,
+    /// Surface split: 1 u32 per Piece, a's Pieces then b's: its Facet (an index into its side's
+    /// Facets in `out_facets`).
+    out_piece_facet: Vec<u32>,
+    /// Surface split: for a then b, the Facet count, then per Facet `[split, face_count,
+    /// raw faces...]`. A raw input face dropped by the parser is a Facet of its own.
+    out_facets: Vec<u32>,
+    /// Surface split: 3 u32s per side `[a, b]`: `[input_face_count, split, piece_count]`.
+    out_split_meta: [u32; 6],
     /// Diagnostics: 3 u32s each, `[code, sources_start, sources_count]`; sources index pairs in
     /// `out_diag_sources`.
     out_diag_meta: Vec<u32>,
@@ -5142,6 +5172,7 @@ impl WasmBRep3DBuffer {
             input_data: Vec::new(),
             parsed_solids: Vec::new(),
             parsed_raw_face_index: Vec::new(),
+            parsed_raw_face_count: Vec::new(),
             solids_dirty: true,
             out_coords: Vec::new(),
             out_loop_meta: Vec::new(),
@@ -5157,6 +5188,15 @@ impl WasmBRep3DBuffer {
             out_group_stats: [0.0; 12],
             out_on_boundary_same_normal: Vec::new(),
             out_shell_side_stats: [0.0; 12],
+            out_face_piece: Vec::new(),
+            out_piece_source: Vec::new(),
+            out_piece_overlap: Vec::new(),
+            out_piece_border_offsets: Vec::new(),
+            out_borders: Vec::new(),
+            out_source_face_split: Vec::new(),
+            out_piece_facet: Vec::new(),
+            out_facets: Vec::new(),
+            out_split_meta: [0; 6],
             out_diag_meta: Vec::new(),
             out_diag_sources: Vec::new(),
             out_diag_measure: Vec::new(),
@@ -5248,6 +5288,7 @@ impl WasmBRep3DBuffer {
         self.solids_dirty = false;
         self.parsed_solids.clear();
         self.parsed_raw_face_index.clear();
+        self.parsed_raw_face_count.clear();
         let data = &self.input_data;
         if data.is_empty() {
             return;
@@ -5312,6 +5353,7 @@ impl WasmBRep3DBuffer {
             }
             self.parsed_solids.push(Solid3D { faces });
             self.parsed_raw_face_index.push(raw_index);
+            self.parsed_raw_face_count.push(num_faces as u32);
         }
     }
 }
@@ -5409,6 +5451,55 @@ impl WasmBRep3DBuffer {
         SourceRef { body: src.body, face }
     }
 
+    /// Append one surface-split side's Facets (body `body`, `raw_count` raw input faces) to
+    /// `out_facets` in raw face indices, and its Pieces' Facets to `out_piece_facet`. Raw faces the
+    /// parser dropped become Facets of their own; Facets stay ordered by first face.
+    fn write_raw_facets(&mut self, body: u32, raw_count: u32, side: &SurfaceSplitSide3D) {
+        /// A Facet in raw input face indices.
+        struct RawFacet {
+            /// Its raw input faces, ascending.
+            faces: Vec<u32>,
+            split: bool,
+            /// Its index in `side.facets`, or `None` for a degenerate face's own Facet.
+            facet: Option<usize>,
+        }
+        let mut facets: Vec<RawFacet> = side
+            .facets
+            .iter()
+            .enumerate()
+            .map(|(k, f)| {
+                let mut faces: Vec<u32> = f
+                    .faces
+                    .iter()
+                    .map(|&face| self.raw_source(SourceRef { body, face }).face)
+                    .collect();
+                faces.sort_unstable();
+                RawFacet { faces, split: f.split, facet: Some(k) }
+            })
+            .collect();
+        let mut covered = vec![false; raw_count as usize];
+        for &face in facets.iter().flat_map(|f| &f.faces) {
+            if let Some(c) = covered.get_mut(face as usize) {
+                *c = true;
+            }
+        }
+        for (face, _) in covered.iter().enumerate().filter(|(_, &c)| !c) {
+            facets.push(RawFacet { faces: vec![face as u32], split: false, facet: None });
+        }
+        facets.sort_by_key(|f| f.faces.first().copied());
+        let mut raw_facet = vec![0u32; side.facets.len()];
+        self.out_facets.push(facets.len() as u32);
+        for (r, f) in facets.iter().enumerate() {
+            if let Some(k) = f.facet {
+                raw_facet[k] = r as u32;
+            }
+            self.out_facets.extend([f.split as u32, f.faces.len() as u32]);
+            self.out_facets.extend_from_slice(&f.faces);
+        }
+        self.out_piece_facet
+            .extend(side.piece_facet.iter().map(|&f| raw_facet[f as usize]));
+    }
+
     fn write_diagnostics(&mut self, diagnostics: &[Diagnostic]) {
         self.out_diag_meta.clear();
         self.out_diag_sources.clear();
@@ -5481,6 +5572,106 @@ pub extern "C" fn wasm_brep3d_clip_surface(
     })
 }
 
+/// Split input bodies 0 (surface a) and 1 (surface b) by each other.
+///
+/// Writes the faces of a's Pieces then b's to the face output buffers
+/// (`wasm_brep3d_get_out_group_face_counts_ptr` gives `[a, b, 0]`), with per face its `[body,
+/// face]` source and its Piece (`wasm_brep3d_get_out_face_piece_ptr`), per side its stats
+/// (`wasm_brep3d_get_out_group_stats_ptr`, groups 0 and 1) and meta
+/// (`wasm_brep3d_get_out_split_meta_ptr`), per Piece its Source face
+/// (`wasm_brep3d_get_out_piece_source_ptr`), Overlap flag (`wasm_brep3d_get_out_piece_overlap_ptr`),
+/// Facet (`wasm_brep3d_get_out_piece_facet_ptr`) and Borders (`wasm_brep3d_get_out_borders_ptr`,
+/// sliced by `wasm_brep3d_get_out_piece_border_offsets_ptr`), per raw input face its Split flag
+/// (`wasm_brep3d_get_out_source_face_split_ptr`), per side its Facets
+/// (`wasm_brep3d_get_out_facets_ptr`, `_len`), and the diagnostics. The generic getters (volume
+/// 0, area, vertex, edge and unmatched counts, the last being open edges) total the two sides.
+/// Returns the total face count.
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_split_surfaces(
+    winding_rule: u32,
+    snap_factor: f64,
+    simplify_collinear: u32,
+) -> u32 {
+    WASM_BREP3D_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.ensure_parsed();
+        let opts = wasm_decode_options(winding_rule, snap_factor, simplify_collinear);
+        let empty = Solid3D { faces: Vec::new() };
+        let a = buf.parsed_solids.first().unwrap_or(&empty);
+        let b = buf.parsed_solids.get(1).unwrap_or(&empty);
+        let res = surface_split::split_surface_faces(&a.faces, &b.faces, opts);
+
+        let sides = [&res.a, &res.b];
+        buf.write_faces(sides.iter().flat_map(|s| s.pieces.faces.iter()));
+        buf.out_face_source.clear();
+        buf.out_face_piece.clear();
+        buf.out_piece_source.clear();
+        buf.out_piece_overlap.clear();
+        buf.out_piece_border_offsets.clear();
+        buf.out_piece_border_offsets.push(0);
+        buf.out_borders.clear();
+        buf.out_source_face_split.clear();
+        buf.out_piece_facet.clear();
+        buf.out_facets.clear();
+        buf.out_group_face_counts = [0; 3];
+        buf.out_group_stats = [0.0; 12];
+        for (i, side) in sides.iter().enumerate() {
+            let g = &side.pieces;
+            for &src in &g.source {
+                let raw = buf.raw_source(src);
+                buf.out_face_source.extend([raw.body, raw.face]);
+            }
+            buf.out_face_piece.extend_from_slice(&side.piece);
+            for &src in &side.piece_source {
+                let raw = buf.raw_source(src);
+                buf.out_piece_source.push(raw.face);
+            }
+            buf.out_piece_overlap.extend(side.overlap.iter().map(|&o| o as u32));
+            for list in &side.borders {
+                for border in list {
+                    let raw = buf.raw_source(border.other);
+                    let side = (border.side == ShellSide::Back) as u32;
+                    buf.out_borders.extend([raw.body, raw.face, side]);
+                }
+                let end = (buf.out_borders.len() / 3) as u32;
+                buf.out_piece_border_offsets.push(end);
+            }
+            let raw_count = buf.parsed_raw_face_count.get(i).copied().unwrap_or(0);
+            let mut split = vec![0u32; raw_count as usize];
+            for (f, &is_split) in side.source_face_split.iter().enumerate() {
+                let raw = buf.raw_source(SourceRef { body: i as u32, face: f as u32 });
+                if let Some(slot) = split.get_mut(raw.face as usize) {
+                    *slot = is_split as u32;
+                }
+            }
+            buf.out_source_face_split.extend(split);
+            buf.write_raw_facets(i as u32, raw_count, side);
+            buf.out_split_meta[3 * i..3 * i + 3].copy_from_slice(&[
+                raw_count,
+                side.split as u32,
+                side.piece_source.len() as u32,
+            ]);
+            buf.out_group_face_counts[i] = g.faces.len() as u32;
+            buf.out_group_stats[4 * i..4 * i + 4].copy_from_slice(&[
+                g.total_area,
+                g.vertex_count as f64,
+                g.edge_count as f64,
+                g.boundary_edge_count as f64,
+            ]);
+        }
+        buf.write_diagnostics(&res.diagnostics);
+        // The generic getters total the two sides; open edges count as unmatched.
+        let groups = || sides.iter().map(|s| &s.pieces);
+        buf.out_volume = 0.0;
+        buf.out_area = groups().fold(0.0, |a, g| a + g.total_area);
+        buf.out_vertex_count = groups().map(|g| g.vertex_count as u32).sum();
+        buf.out_edge_count = groups().map(|g| g.edge_count as u32).sum();
+        buf.out_unmatched_he_count = groups().map(|g| g.boundary_edge_count as u32).sum();
+
+        groups().map(|g| g.faces.len() as u32).sum()
+    })
+}
+
 /// Split input body 0 (a solid) by input body 1 (a shell).
 ///
 /// Writes both sides to the face output buffers in order front, back
@@ -5531,6 +5722,56 @@ pub extern "C" fn wasm_brep3d_split_solid_by_shell(
 
         buf.out_group_face_counts.iter().sum()
     })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_face_piece_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_face_piece.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_piece_source_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_piece_source.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_piece_overlap_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_piece_overlap.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_piece_border_offsets_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_piece_border_offsets.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_borders_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_borders.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_source_face_split_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_source_face_split.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_piece_facet_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_piece_facet.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_facets_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_facets.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_facets_len() -> u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_facets.len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_brep3d_get_out_split_meta_ptr() -> *const u32 {
+    WASM_BREP3D_BUF.with(|cell| cell.borrow().out_split_meta.as_ptr())
 }
 
 #[no_mangle]

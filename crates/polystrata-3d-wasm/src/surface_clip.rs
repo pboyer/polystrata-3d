@@ -370,38 +370,45 @@ fn emit_surface_pieces(
     let on_boundary = PatchClass::OnBoundary { same_normal: false }.group();
     let mut result = SurfaceClipResult3D::default();
     for (group, (g_loops, g_keys)) in group_loops.into_iter().zip(group_keys).enumerate() {
-        let (brep, origin) = assemble_brep_result_3d_tracked(
-            g_loops,
-            &arr.verts,
-            &arr.planes,
-            arr.center,
-            arr.diagonal,
-        );
-        let source: Vec<SourceRef> = origin
-            .iter()
-            .map(|&o| arr.norm_faces[g_keys[o].source_nf].source_ref())
-            .collect();
+        let source_nf: Vec<usize> = g_keys.iter().map(|k| k.source_nf).collect();
+        let (pieces, origin) = assemble_pieces(arr, g_loops, &source_nf);
         if group == on_boundary {
             result.on_boundary_same_normal = origin.iter().map(|&o| g_keys[o].same_normal).collect();
         }
-        let triangles = brep
-            .solid
-            .faces
-            .iter()
-            .flat_map(triangulate_face_3d)
-            .collect();
-        let pieces = SurfacePieces3D {
-            total_area: brep.total_surface_area,
-            vertex_count: brep.vertex_count,
-            edge_count: brep.edge_count,
-            boundary_edge_count: brep.unmatched_half_edge_count,
-            faces: brep.solid.faces,
-            source,
-            triangles,
-        };
         *[&mut result.inside, &mut result.outside, &mut result.on_boundary][group] = pieces;
     }
     result
+}
+
+/// Assemble `loops` (each with the `norm_faces` index it was cut from) into one group of pieces;
+/// also returns, per output face, the index into `loops` it came from.
+pub(crate) fn assemble_pieces(
+    arr: &arrangement::Arrangement3D,
+    loops: Vec<PlaneFace>,
+    loop_source_nf: &[usize],
+) -> (SurfacePieces3D, Vec<usize>) {
+    let (brep, origin) =
+        assemble_brep_result_3d_tracked(loops, &arr.verts, &arr.planes, arr.center, arr.diagonal);
+    let source: Vec<SourceRef> = origin
+        .iter()
+        .map(|&o| arr.norm_faces[loop_source_nf[o]].source_ref())
+        .collect();
+    let triangles = brep
+        .solid
+        .faces
+        .iter()
+        .flat_map(triangulate_face_3d)
+        .collect();
+    let pieces = SurfacePieces3D {
+        total_area: brep.total_surface_area,
+        vertex_count: brep.vertex_count,
+        edge_count: brep.edge_count,
+        boundary_edge_count: brep.unmatched_half_edge_count,
+        faces: brep.solid.faces,
+        source,
+        triangles,
+    };
+    (pieces, origin)
 }
 
 #[cfg(test)]

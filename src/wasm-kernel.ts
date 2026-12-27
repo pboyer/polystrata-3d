@@ -32,6 +32,21 @@ export interface Polystrata3DWasmExports {
     snapFactor: number,
     simplifyCollinear: number,
   ) => number;
+  wasm_brep3d_split_surfaces: (
+    windingRule: number,
+    snapFactor: number,
+    simplifyCollinear: number,
+  ) => number;
+  wasm_brep3d_get_out_face_piece_ptr: () => number;
+  wasm_brep3d_get_out_piece_source_ptr: () => number;
+  wasm_brep3d_get_out_piece_overlap_ptr: () => number;
+  wasm_brep3d_get_out_piece_border_offsets_ptr: () => number;
+  wasm_brep3d_get_out_borders_ptr: () => number;
+  wasm_brep3d_get_out_source_face_split_ptr: () => number;
+  wasm_brep3d_get_out_piece_facet_ptr: () => number;
+  wasm_brep3d_get_out_facets_ptr: () => number;
+  wasm_brep3d_get_out_facets_len: () => number;
+  wasm_brep3d_get_out_split_meta_ptr: () => number;
   wasm_brep3d_get_out_shell_side_stats_ptr: () => number;
   wasm_brep3d_get_out_face_source_ptr: () => number;
   wasm_brep3d_get_out_group_face_counts_ptr: () => number;
